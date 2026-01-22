@@ -530,23 +530,35 @@ func getDefaultLogDir() string {
 	return defaultLogDir
 }
 
+// JuiceFS 的 mount 方法是整个文件系统最核心的逻辑，它负责从解析参数、连接存储、处理守护进程（Daemon）切换，直到最终挂载文件系统。
+// Stage 0：验证官。检查参数、路径、能否连上 Redis 和 S3，如果不成，直接报错给终端用户。
+// Stage 1 (Supervisor)：守护者。作为一个父进程守着服务进程，如果挂载进程崩了，它负责上报或尝试处理。
+// Stage 2/3 (Service)：打工人。真正的挂载服务进程，负责把内核的 FUSE 请求翻译成 Redis 和 S3 的操作。
 func mount(c *cli.Context) error {
+	// 校验参数，至少需要 2 个参数：元数据地址和挂载点
 	setup(c, 2)
+	// 获取元数据引擎地址（如 redis://...）
 	addr := c.Args().Get(0)
+	// 在进程列表中隐藏元数据地址中的密码
 	removePassword(addr)
+	// 获取挂载点路径
 	mp := c.Args().Get(1)
-
+	// 获取当前处于第几阶段（0:初始, 1:监控/父进程, 2:挂载服务进程）
 	stage := getDaemonStage()
 	if stage < 0 || stage > 2 {
 		logger.Fatalf("Invalid daemon stage: %d", stage)
 	}
+	// 检查是否存在父进程监控
 	supervisor := os.Getenv("JFS_SUPERVISOR")
 	if supervisor != "" || runtime.GOOS == "windows" {
+		// Windows 或已有监控时，直接进入服务模式
 		stage = 3
 	}
 
 	var err error
+	// 初始阶段 (Stage 0) 的准备工作
 	if stage == 0 || supervisor == "test" {
+		// 获取挂载点的绝对路径，限时 3 秒
 		err = utils.WithTimeout(context.TODO(), func(context.Context) error {
 			mp, err = filepath.Abs(mp)
 			return err
@@ -554,18 +566,23 @@ func mount(c *cli.Context) error {
 		if err != nil {
 			logger.Fatalf("abs %s: %s", mp, err)
 		}
+		// 禁止挂载到根目录
 		if mp == "/" {
 			logger.Fatalf("should not mount on the root directory")
 		}
+		// 创建挂载点目录（如果不存在）
 		prepareMp(mp)
+		// 如果用户指定了 --update-fstab，尝试更新 /etc/fstab
 		if runtime.GOOS == "linux" && c.Bool("update-fstab") && !calledViaMount(os.Args) && !insideContainer() {
 			if os.Getuid() != 0 {
 				logger.Warnf("--update-fstab should be used with root")
 			} else {
 				var e1, e2 error
+				// 创建 /sbin/mount.juicefs 软链接
 				if e1 = tryToInstallMountExec(); e1 != nil {
 					logger.Warnf("failed to create /sbin/mount.juicefs: %s", e1)
 				}
+				// 将挂载信息写入 fstab
 				if e2 = updateFstab(c); e2 != nil {
 					logger.Warnf("failed to update fstab: %s", e2)
 				}
@@ -579,6 +596,7 @@ func mount(c *cli.Context) error {
 	var format = &meta.Format{}
 	var metaCli meta.Meta
 	var blob object.ObjectStorage
+	// 生成元数据配置对象
 	metaConf := getMetaConf(c, mp, c.Bool("read-only") || utils.StringContains(strings.Split(c.String("o"), ","), "ro"))
 	if runtime.GOOS == "windows" {
 		metaConf.CaseInsensi = !c.Bool("case-sensitive")
@@ -587,17 +605,22 @@ func mount(c *cli.Context) error {
 	// stage 2: need the volume name to check if it's already mounted
 	// stage 3: the real service process
 	if stage != 1 {
+		// 创建元数据客户端
 		metaCli = meta.NewClient(addr, metaConf)
+		// 从元数据引擎加载文件系统格式信息
 		format, err = metaCli.Load(true)
 		if err != nil {
 			return err
 		}
 	}
-
+	// 获取数据块配置
 	chunkConf := getChunkConf(c, format)
+	// 获取虚拟文件系统(VFS)配置
 	vfsConf := getVfsConf(c, metaConf, format, chunkConf)
+	// 设置 FUSE 相关挂载选项
 	setFuseOption(c, format, vfsConf)
 	if stage == 0 || stage == 3 {
+		// 创建对象存储客户端（如 S3, OSS）
 		blob, err = NewReloadableStorage(format, metaCli, updateFormat(c))
 		if err != nil {
 			return fmt.Errorf("object storage: %s", err)
@@ -608,6 +631,7 @@ func mount(c *cli.Context) error {
 
 	if stage < 3 {
 		// supervisor serves no user request
+		// Stage 0 只是校验，先断开连接
 		if metaCli != nil {
 			if err = metaCli.Shutdown(); err != nil {
 				logger.Errorf("[pid=%d] meta shutdown: %s", os.Getpid(), err)
@@ -615,6 +639,7 @@ func mount(c *cli.Context) error {
 		}
 		if blob != nil {
 			// test storage at startup to fail fast instead of throwing EIO in the middle of user's workload
+			// 如果指定了检查存储，则测试读写
 			if c.Bool("check-storage") {
 				start := time.Now()
 				if err = test(blob); err != nil {
@@ -627,6 +652,7 @@ func mount(c *cli.Context) error {
 			object.Shutdown(blob)
 		}
 		var foreground bool
+		// 决定是否在前台运行
 		if runtime.GOOS == "windows" || !c.Bool("background") || os.Getenv("JFS_FOREGROUND") != "" {
 			foreground = true
 		} else if c.Bool("background") || os.Getenv("__DAEMON_STAGE") != "" {
@@ -634,51 +660,63 @@ func mount(c *cli.Context) error {
 		} else {
 			foreground = os.Getppid() == 1 && !insideContainer()
 		}
+		// 前台运行时，开启监控协程检查挂载点是否正常
 		if foreground {
 			go checkMountpoint(format.Name, mp, c.String("log"), false)
 		} else {
+			// 核心：Fork 自己，进入后台模式（Stage 1/2）
 			daemonRun(c, addr, vfsConf) // only stage 0 needs the vfsConf
 		}
 		os.Setenv("JFS_SUPERVISOR", strconv.Itoa(os.Getppid()))
+		// 最终调用 exec 执行挂载命令
 		return launchMount(c, mp, vfsConf)
 	} else if runtime.GOOS == "windows" && c.Bool("background") {
 		daemonRun(c, addr, vfsConf)
 		return nil
 	}
 	logger.Infof("JuiceFS version %s", version.Version())
-
+	// 服务运行阶段 (Stage 3 / 挂载进程)
 	if commPath := os.Getenv("_FUSE_FD_COMM"); commPath != "" {
 		vfsConf.CommPath = commPath
 		vfsConf.StatePath = fmt.Sprintf("/tmp/state%d.json", os.Getppid())
 	}
-
+	// 处理子目录挂载（Chroot）
 	if st := metaCli.Chroot(meta.Background(), metaConf.Subdir); st != 0 {
 		return st
 	}
 	// Wrap the default registry, all prometheus.MustRegister() calls should be afterwards
+	// 注册 Prometheus 监控指标
 	registerer, registry := wrapRegister(c, mp, format.Name)
-
+	// 初始化带本地缓存的块存储
 	store := chunk.NewCachedStore(blob, *chunkConf, registerer)
+	// 关联元数据与数据存储消息处理
 	registerMetaMsg(metaCli, store, chunkConf)
-
+	// 与元数据引擎建立会话（保持心跳）
 	err = metaCli.NewSession(true)
 	if err != nil {
 		logger.Fatalf("new session: %s", err)
 	}
-
+	// 当文件系统配置更新时，动态调整限速等参数
 	metaCli.OnReload(func(fmt *meta.Format) {
 		updateFormat(c)(fmt)
 		store.UpdateLimit(fmt.UploadLimit, fmt.DownloadLimit)
 	})
+	// 创建 VFS 实例（JuiceFS 的业务灵魂）
 	v := vfs.NewVFS(vfsConf, metaCli, store, registerer, registry)
+	// 注册系统信号处理程序（处理中断、优雅退出）
 	installHandler(metaCli, mp, v, blob)
 	v.UpdateFormat = updateFormat(c)
+	// 启动后台任务（清理旧缓存、刷新元数据等）
 	initBackgroundTasks(c, vfsConf, metaConf, metaCli, blob, registerer, registry)
+	// 真正阻塞运行的方法，调用 libfuse 进入内核等待读写请求
 	mountMain(v, c)
+	// 进程退出前，尝试将所有未提交的缓存数据刷入对象存储
 	if err := v.FlushAll(""); err != nil {
 		logger.Errorf("flush all delayed data: %s", err)
 	}
+	// 优雅关闭会话
 	err = metaCli.CloseSession()
+	// 关闭存储连接
 	object.Shutdown(blob)
 	logger.Infof("The juicefs mount process exit successfully, mountpoint: %s", metaConf.MountPoint)
 	return err

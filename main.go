@@ -23,9 +23,12 @@ import (
 	"github.com/juicedata/juicefs/pkg/utils"
 )
 
+// 初始化并获取一个全局日志对象
+
 var logger = utils.GetLogger("juicefs")
 
 func main() {
+	// os.Args[0] 是程序名，后面的元素是具体的子命令和选项
 	err := cmd.Main(os.Args)
 	if err != nil {
 		logger.Fatal(err)

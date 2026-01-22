@@ -16,6 +16,12 @@
 
 package meta
 
+// 定义了**元数据管理（Metadata Management）**的核心抽象。
+//JuiceFS 与传统分布式文件系统的最大区别在于它实现了“数据”与“元数据”的分离，而 Meta 接口就是负责操作元数据的“司令部”。
+// Meta 的核心作用是作为文件系统的“大脑”。
+// 在 JuiceFS 中，真正的文件数据块（Data Blocks）存储在对象存储（如 S3, OSS）中，但文件的层次结构、权限、名称、大小以及数据块的索引信息全部存储在元数据引擎（如 Redis, MySQL, TiKV 等）中。
+// Meta 接口定义了 JuiceFS 访问这些底层数据库的通用标准，使得 JuiceFS 可以支持多种不同的数据库作为底层引擎，而上层逻辑（VFS 层）无需关心底层是用 Redis 还是 MySQL 存储的。
+
 import (
 	"context"
 	"fmt"
@@ -34,12 +40,15 @@ import (
 
 const (
 	// MaxVersion is the max of supported versions.
+	// 当前支持的最大元数据格式版本
 	MaxVersion = 1
 	// ChunkBits is the size of a chunk.
 	ChunkBits = 26
 	// ChunkSize is size of a chunk
+	// 文件被切分后的固定逻辑块大小。
 	ChunkSize = 1 << ChunkBits // 64M
 	// DeleteSlice is a message to delete a slice from object store.
+	// 定义了分布式系统内部的各种消息指令类型，用于元数据后台任务。
 	DeleteSlice = 1000
 	// CompactChunk is a message to compact a chunk in object store.
 	CompactChunk = 1001
@@ -59,6 +68,7 @@ const (
 	CompactPath = 1008
 )
 
+// 定义文件类型（文件、目录、符号链接、设备文件等），与 Unix 标准兼容。
 const (
 	TypeFile      = 1 // type for regular file
 	TypeDirectory = 2 // type for directory
@@ -78,6 +88,7 @@ const (
 	RenameRestore // internal
 )
 
+// 定义了分布式系统内部的各种消息指令类型，用于元数据后台任务。
 const (
 	// SetAttrMode is a mask to update a attribute of node
 	SetAttrMode = 1 << iota
@@ -113,13 +124,18 @@ const (
 const MaxName = 255
 const MaxSymlink = 4096
 
+// 索引节点编号（Inode Number），文件的唯一 ID。
 type Ino uint64
 
+// 根目录。
 const RootInode Ino = 1
+
+// 回收站的起始 ID。
 const TrashInode Ino = 0x7FFFFFFF10000000 // larger than vfs.minInternalNode
 
 const RmrDefaultThreads = 50
 
+// Inode的方法，判断正常、有效还是垃圾
 func (i Ino) String() string {
 	return strconv.FormatUint(uint64(i), 10)
 }
@@ -151,26 +167,32 @@ const CDATA = 0xFF     // 4 bytes: data length
 type MsgCallback func(...interface{}) error
 
 // Attr represents attributes of a node.
+// 最核心的结构体，存储文件的所有属性（元数据）
 type Attr struct {
-	Flags     uint8  // flags
-	Typ       uint8  // type of a node
-	Mode      uint16 // permission mode
-	Uid       uint32 // owner id
-	Gid       uint32 // group id of owner
-	Rdev      uint32 // device number
+	Flags uint8 // flags
+	// 文件类型与权限。
+	Typ  uint8  // type of a node
+	Mode uint16 // permission mode
+	// 所有者。
+	Uid  uint32 // owner id
+	Gid  uint32 // group id of owner
+	Rdev uint32 // device number
+	// 访问、修改、状态改变时间。
 	Atime     int64  // last access time
 	Mtime     int64  // last modified time
 	Ctime     int64  // last change time for meta
 	Atimensec uint32 // nanosecond part of atime
 	Mtimensec uint32 // nanosecond part of mtime
 	Ctimensec uint32 // nanosecond part of ctime
-	Nlink     uint32 // number of links (sub-directories or hardlinks)
-	Length    uint64 // length of regular file
-
+	// 链接数。
+	Nlink uint32 // number of links (sub-directories or hardlinks)
+	// 文件实际大小。
+	Length uint64 // length of regular file
+	// 父目录 Inode
 	Parent    Ino  // inode of parent; 0 means tracked by parentKey (for hardlinks)
 	Full      bool // the attributes are completed or not
 	KeepCache bool // whether to keep the cached page or not
-
+	//访问控制列表 ID。
 	AccessACL  uint32 // access ACL id (identical ACL rules share the same access ACL ID.)
 	DefaultACL uint32 // default ACL id (default ACL and the access ACL share the same cache and store)
 }
@@ -303,6 +325,7 @@ func (a *Attr) SMode() uint32 {
 }
 
 // Entry is an entry inside a directory.
+// 代表目录下的一个项（包含名字和对应的 Inode 指向）
 type Entry struct {
 	Inode Ino
 	Name  []byte
@@ -311,6 +334,7 @@ type Entry struct {
 
 // Slice is a slice of a chunk.
 // Multiple slices could be combined together as a chunk.
+// 描述文件数据在对象存储中的实际切片位置（Id、偏移量、长度）。
 type Slice struct {
 	Id   uint64
 	Size uint32
@@ -359,6 +383,7 @@ type Plock struct {
 }
 
 // Session contains detailed information of a client session
+// 存储客户端会话信息，用于文件锁和回收站管理。
 type Session struct {
 	Sid    uint64
 	Expire time.Time
@@ -369,18 +394,24 @@ type Session struct {
 }
 
 // Meta is a interface for a meta service for file system.
+// 这是定义具体元数据引擎必须实现的功能：
 type Meta interface {
 	// Name of database
+	// 返回数据库引擎名称（如 "redis"）。
 	Name() string
 	// Init is used to initialize a meta service.
+	// 初始化数据库结构。
 	Init(format *Format, force bool) error
 	// Shutdown close current database connections.
+	// 关闭数据库连接。
 	Shutdown() error
 	// Reset cleans up all metadata, VERY DANGEROUS!
 	Reset() error
 	// Load loads the existing setting of a formatted volume from meta service.
+	// 加载文件系统格式配置（如块大小、加密方式）。
 	Load(checkVersion bool) (*Format, error)
 	// NewSession creates or update client session.
+	// 客户端挂载和卸载时的会话管理，用于保障数据一致性和锁清理。
 	NewSession(record bool) error
 	// CloseSession does cleanup and close the session.
 	CloseSession() error
@@ -397,6 +428,7 @@ type Meta interface {
 	// CleanStaleSessions cleans up sessions not active for more than 5 minutes
 	CleanStaleSessions(ctx Context)
 	// CleanupTrashBefore deletes all files in trash before the given time.
+	// 清理指定时间之前的回收站内容。
 	CleanupTrashBefore(ctx Context, edge time.Time, increProgress func(int), stats *CleanupTrashStats)
 	// CleanupDetachedNodesBefore deletes all detached nodes before the given time.
 	CleanupDetachedNodesBefore(ctx Context, edge time.Time, increProgress func())
@@ -406,18 +438,21 @@ type Meta interface {
 	// Access checks the access permission on given inode.
 	Access(ctx Context, inode Ino, modemask uint8, attr *Attr) syscall.Errno
 	// Lookup returns the inode and attributes for the given entry in a directory.
+	// 在目录中查找特定文件名的 Inode。
 	Lookup(ctx Context, parent Ino, name string, inode *Ino, attr *Attr, checkPerm bool) syscall.Errno
 	// Resolve fetches the inode and attributes for an entry identified by the given path.
 	// ENOTSUP will be returned if there's no natural implementation for this operation or
 	// if there are any symlink following involved.
 	Resolve(ctx Context, parent Ino, path string, inode *Ino, attr *Attr) syscall.Errno
 	// GetAttr returns the attributes for given node.
+	// 获取或修改文件属性（如 chmod, chown）
 	GetAttr(ctx Context, inode Ino, attr *Attr) syscall.Errno
 	// SetAttr updates the attributes for given node.
 	SetAttr(ctx Context, inode Ino, set uint16, sggidclearmode uint8, attr *Attr) syscall.Errno
 	// Check setting attr is allowed or not
 	CheckSetAttr(ctx Context, inode Ino, set uint16, attr Attr) syscall.Errno
 	// Truncate changes the length for given file.
+	// 修改文件长度并清理多余的块记录。
 	Truncate(ctx Context, inode Ino, flags uint8, attrlength uint64, attr *Attr, skipPermCheck bool) syscall.Errno
 	// Fallocate preallocate given space for given file.
 	Fallocate(ctx Context, inode Ino, mode uint8, off uint64, size uint64, length *uint64) syscall.Errno
@@ -426,11 +461,13 @@ type Meta interface {
 	// Symlink creates a symlink in a directory with given name.
 	Symlink(ctx Context, parent Ino, name string, path string, inode *Ino, attr *Attr) syscall.Errno
 	// Mknod creates a node in a directory with given name, type and permissions.
+	// 创建不同类型的文件或目录。
 	Mknod(ctx Context, parent Ino, name string, _type uint8, mode uint16, cumask uint16, rdev uint32, path string, inode *Ino, attr *Attr) syscall.Errno
 	// Mkdir creates a sub-directory with given name and mode.
 	Mkdir(ctx Context, parent Ino, name string, mode uint16, cumask uint16, copysgid uint8, inode *Ino, attr *Attr) syscall.Errno
 	// Unlink removes a file entry from a directory.
 	// The file will be deleted if it's not linked by any entries and not open by any sessions.
+	// 删除文件或目录。
 	Unlink(ctx Context, parent Ino, name string, skipCheckTrash ...bool) syscall.Errno
 	// BatchUnlink remove some file entries from the same directory
 	BatchUnlink(ctx Context, parent Ino, entries []*Entry, count *uint64, skipCheckTrash bool) syscall.Errno
@@ -443,6 +480,7 @@ type Meta interface {
 	// Link creates an entry for node.
 	Link(ctx Context, inodeSrc, parent Ino, name string, attr *Attr) syscall.Errno
 	// Readdir returns all entries for given directory, which include attributes if plus is true.
+	// 读取目录下的所有条目。
 	Readdir(ctx Context, inode Ino, wantattr uint8, entries *[]*Entry) syscall.Errno
 	// NewDirHandler returns a stream for directory entries.
 	NewDirHandler(ctx Context, inode Ino, plus bool, initEntries []*Entry) (DirHandler, syscall.Errno)
@@ -453,10 +491,12 @@ type Meta interface {
 	// Close a file.
 	Close(ctx Context, inode Ino) syscall.Errno
 	// Read returns the list of slices on the given chunk.
+	// 根据 Inode 和块索引，返回该数据块对应的所有 Slice 列表（告诉上层去对象存储的哪里读数据）。
 	Read(ctx Context, inode Ino, indx uint32, slices *[]Slice) syscall.Errno
 	// NewSlice returns an id for new slice.
 	NewSlice(ctx Context, id *uint64) syscall.Errno
 	// Write put a slice of data on top of the given chunk.
+	// 更新元数据，记录新写入的数据片。
 	Write(ctx Context, inode Ino, indx uint32, off uint32, slice Slice, mtime time.Time) syscall.Errno
 	// InvalidateChunkCache invalidate chunk cache
 	InvalidateChunkCache(ctx Context, inode Ino, indx uint32) syscall.Errno
@@ -476,15 +516,18 @@ type Meta interface {
 	// RemoveXattr removes the extended attribute of a node.
 	RemoveXattr(ctx Context, inode Ino, name string) syscall.Errno
 	// Flock tries to put a lock on given file.
+	// 实现文件锁（建议锁和强制锁）
 	Flock(ctx Context, inode Ino, owner uint64, ltype uint32, block bool) syscall.Errno
 	// Getlk returns the current lock owner for a range on a file.
 	Getlk(ctx Context, inode Ino, owner uint64, ltype *uint32, start, end *uint64, pid *uint32) syscall.Errno
 	// Setlk sets a file range lock on given file.
+	// 实现文件锁（建议锁和强制锁）
 	Setlk(ctx Context, inode Ino, owner uint64, block bool, ltype uint32, start, end uint64, pid uint32) syscall.Errno
 
 	// Compact all the chunks by merge small slices together
 	CompactAll(ctx Context, threads int, bar *utils.Bar) syscall.Errno
 	// Compact chunks for specified path
+	// 手动触发元数据紧凑化，合并小碎片的元数据记录。
 	Compact(ctx Context, inode Ino, concurrency int, preFunc, postFunc func()) syscall.Errno
 
 	// ListSlices returns all slices used by all files.
@@ -493,6 +536,7 @@ type Meta interface {
 	// count represents the number of attempted deletions of entries (even if failed).
 	Remove(ctx Context, parent Ino, name string, skipTrash bool, numThreads int, count *uint64) syscall.Errno
 	// Get summary of a node; for a directory it will accumulate all its child nodes
+	// 递归统计目录的大小、文件数（类似于 du 命令）
 	GetSummary(ctx Context, inode Ino, summary *Summary, recursive bool, strict bool) syscall.Errno
 	// GetTreeSummary returns a summary in tree structure
 	GetTreeSummary(ctx Context, root *TreeSummary, depth, topN uint8, strict bool, updateProgress func(count uint64, bytes uint64)) syscall.Errno
@@ -519,6 +563,7 @@ type Meta interface {
 	ScanUserGroupUsage(ctx Context) error
 
 	// Dump the tree under root, which may be modified by checkRoot
+	// 元数据的导出与导入（备份恢复）。
 	DumpMeta(w io.Writer, root Ino, threads int, keepSecret, fast, skipTrash bool) error
 	LoadMeta(r io.Reader) error
 
@@ -558,6 +603,7 @@ type Creator func(driver, addr string, conf *Config) (Meta, error)
 
 var metaDrivers = make(map[string]Creator)
 
+// 驱动注册函数，Redis/MySQL 等实现类在 init() 时会调用它。
 func Register(name string, register Creator) {
 	metaDrivers[name] = register
 }
@@ -589,6 +635,7 @@ func readPasswordFromFile(filePath string) (string, error) {
 	return strings.TrimSpace(string(content)), nil
 }
 
+// 安全增强函数，从环境变量读取敏感信息（如数据库密码）并注入到连接字符串中。
 func setPasswordFromEnv(uri string) (string, error) {
 	var password string
 	var err error
@@ -609,31 +656,43 @@ func setPasswordFromEnv(uri string) (string, error) {
 }
 
 // NewClient creates a Meta client for given uri.
+// 工厂函数。根据传入的连接字符串（如 redis://...），识别驱动并创建对应的 Meta 实例。
+// 核心职责是：根据用户提供的连接字符串（URI），识别出对应的数据库驱动（如 Redis, MySQL, TiKV 等），并初始化一个实现了 Meta 接口的客户端实例。
 func NewClient(uri string, conf *Config) Meta {
 	var err error
+	// 检查 URI 是否包含协议分隔符 ://。如果不包含，JuiceFS 默认认为用户使用的是 Redis
 	if !strings.Contains(uri, "://") {
 		uri = "redis://" + uri
 	}
+	// 通过定位 :// 的位置，将字符串切分为驱动类型（driver）和连接地址两部分。
 	p := strings.Index(uri, "://")
 	if p < 0 {
 		logger.Fatalf("invalid uri: %s", uri)
 	}
 	driver := uri[:p]
+	// 针对需要安全认证的关系型数据库（MySQL/PostgreSQL），尝试从环境变量（如 META_PASSWORD）中读取密码并注入到 URI 中。
+	//这样可以避免用户在命令行参数中明文暴露数据库密码。
 	if driver == "mysql" || driver == "postgres" {
 		if uri, err = setPasswordFromEnv(uri); err != nil {
 			logger.Fatalf(err.Error())
 		}
 	}
 	logger.Infof("Meta address: %s", utils.RemovePassword(uri))
+	// metaDrivers 是一个全局 Map，存储了所有已注册的元数据引擎构造函数。如果用户指定的驱动（如 tikv）没有被编译进程序或未注册，程序将报错退出。
 	f, ok := metaDrivers[driver]
 	if !ok {
 		logger.Fatalf("Invalid meta driver: %s", driver)
 	}
+	// 如果未传入配置，使用系统默认配置
 	if conf == nil {
 		conf = DefaultConf()
 	} else {
 		conf.SelfCheck()
 	}
+	// 调用具体驱动的构造函数 f。
+	// driver: 驱动名称。
+	// uri[p+3:]: 去掉协议头后的剩余部分（即真正的数据库连接地址，如 localhost:3306/juicefs）。
+	// conf: 配置对象。
 	m, err := f(driver, uri[p+3:], conf)
 	if err != nil {
 		logger.Fatalf("Meta %s is not available: %s", utils.RemovePassword(uri), err)
