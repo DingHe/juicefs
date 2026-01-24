@@ -69,24 +69,45 @@ type edge struct {
 	Type   uint8  `xorm:"notnull"`
 }
 
+// node 结构体的主要作用是 描述文件系统中一个对象（文件、目录、符号链接等）的所有元数据（Metadata）。
+// 由于 JuiceFS 是一个“数据与元数据分离”的文件系统，文件内容（Data）存储在对象存储（如 S3）中，而文件的属性（权限、大小、时间戳等）则存储在元数据引擎中。
+// node 类就是元数据引擎中每一条“记录”的映射模型。它通过 xorm 标签与数据库表字段关联，负责在内存对象与数据库行之间进行转换。
 type node struct {
-	Inode        Ino    `xorm:"pk"`
-	Type         uint8  `xorm:"notnull"`
-	Flags        uint8  `xorm:"notnull"`
-	Mode         uint16 `xorm:"notnull"`
-	Uid          uint32 `xorm:"notnull"`
-	Gid          uint32 `xorm:"notnull"`
-	Atime        int64  `xorm:"notnull"`
-	Mtime        int64  `xorm:"notnull"`
-	Ctime        int64  `xorm:"notnull"`
-	Atimensec    int16  `xorm:"notnull default 0"`
-	Mtimensec    int16  `xorm:"notnull default 0"`
-	Ctimensec    int16  `xorm:"notnull default 0"`
-	Nlink        uint32 `xorm:"notnull"`
-	Length       uint64 `xorm:"notnull"`
-	Rdev         uint32
-	Parent       Ino
-	AccessACLId  uint32 `xorm:"'access_acl_id'"`
+	// 唯一标识符。对应文件系统中的 Inode Number，作为数据库的主键 (pk)，用于全局唯一标识一个文件或目录。
+	Inode Ino `xorm:"pk"`
+	// 节点类型。标识该节点是普通文件、目录、软链接、FIFO、或是 Socket。
+	Type uint8 `xorm:"notnull"`
+	// 用于存储一些特殊属性，例如是否被“不可修改” (immutable)、是否是“追加” (append-only) 等状态。
+	Flags uint8 `xorm:"notnull"`
+	// 权限模式。存储文件的访问权限（如 755, 644）以及位掩码。
+	Mode uint16 `xorm:"notnull"`
+	// 所有者 ID。所属用户的用户标识符。
+	Uid uint32 `xorm:"notnull"`
+	// 所属组 ID。所属用户组的标识符。
+	Gid uint32 `xorm:"notnull"`
+	// 最后访问时间。单位为秒（Unix 时间戳）。
+	Atime int64 `xorm:"notnull"`
+	// 最后修改时间。文件内容发生变化时的更新时间。
+	Mtime int64 `xorm:"notnull"`
+	// 状态改变时间。元数据（如权限、所有者）发生变化时的更新时间。
+	Ctime int64 `xorm:"notnull"`
+	// Atime 纳秒部分。为了提供比秒更精确的时间戳。
+	Atimensec int16 `xorm:"notnull default 0"`
+	// Mtime 纳秒部分。同上。
+	Mtimensec int16 `xorm:"notnull default 0"`
+	// Ctime 纳秒部分。同上。
+	Ctimensec int16 `xorm:"notnull default 0"`
+	// 硬链接数。指向该 Inode 的硬链接数量。当该值为 0 时，文件会被真正删除。
+	Nlink uint32 `xorm:"notnull"`
+	// 长度。文件的大小（字节数）。对于目录，通常是其包含条目的大小。
+	Length uint64 `xorm:"notnull"`
+	// 设备号。如果该节点是字符设备或块设备，则存储其主从设备号。
+	Rdev uint32
+	// 父节点 ID。记录父目录的 Inode。这在某些特定的元数据引擎实现中用于快速构建路径映射。
+	Parent Ino
+	// 访问控制列表 ID。对应具体的 ACL 规则，用于实现比标准 POSIX 权限更细粒度的权限控制。
+	AccessACLId uint32 `xorm:"'access_acl_id'"`
+	// 默认 ACL ID。通常用于目录，指定在该目录下创建新对象时继承的默认 ACL。
 	DefaultACLId uint32 `xorm:"'default_acl_id'"`
 }
 
@@ -262,15 +283,23 @@ type userGroupQuota struct {
 	UsedInodes int64  `xorm:"notnull"`
 }
 
+// 在 JuiceFS 的 SQL 元数据实现中，dbMeta 是 Meta 接口的具体实现类之一。
+// 它封装了所有基于关系型数据库（如 MySQL、PostgreSQL、SQLite）的操作逻辑。
 type dbMeta struct {
+	// 基础元数据组合。这是一个嵌入字段，包含了所有元数据引擎通用的逻辑（如配置信息、统计指标、缓存管理等）。通过这种组合方式，dbMeta 继承了基础功能。
 	*baseMeta
-	db    *xorm.Engine
+	// 数据库操作引擎。JuiceFS 使用 XORM 作为 ORM 框架。这个对象负责管理底层的数据库连接池、执行 SQL 语句以及处理不同数据库方言（Dialect）的差异。
+	db *xorm.Engine
+	// 会话池。用于缓存和复用 xorm.Session 对象。由于在高并发文件操作下频繁创建/销毁数据库会话开销很大，通过 sync.Pool 可以显著降低内存分配压力和 GC 负担。
 	spool *sync.Pool
-	snap  *dbSnap
-
+	// 元数据快照管理。用于处理与元数据快照相关的逻辑。当用户执行快照操作时，通过该属性来管理数据库中特定状态的视图。
+	snap *dbSnap
+	// 禁用只读事务标记。这是一个针对特定数据库或环境的优化参数。如果为 true，系统在执行只读操作时将不会开启显式的只读事务，以减少某些数据库驱动下的性能开销。
 	noReadOnlyTxn bool
-	statement     map[string]string
-	tablePrefix   string
+	// SQL 语句缓存映射。正如我们在 initStatement 方法中看到的，它存储了从“抽象 SQL 键”到“带表前缀的实际 SQL”的映射。执行 SQL 时会从这里快速检索。
+	statement map[string]string
+	// 表前缀字符串。存储当前文件系统在数据库中使用的表名前缀（例如 jfs_）。它确保了 dbMeta 在操作表时能够定位到正确的表名。
+	tablePrefix string
 }
 
 var _ Meta = (*dbMeta)(nil)
@@ -347,26 +376,40 @@ func (m *dbMeta) sqlConv(sql string) string {
 	return m.statement[sql]
 }
 
+// 核心作用是预构建并缓存 SQL 语句模板。
+// 动态表前缀支持：JuiceFS 支持 table_prefix（表前缀），因此不能直接在代码里写死 SELECT * FROM node。
+// 方言兼容性：不同的数据库（MySQL, PostgreSQL, SQLite）在处理“存在即更新”时语法不同（如 ON DUPLICATE KEY 对应 MySQL，ON CONFLICT 对应 PostgreSQL/SQLite）。
+// 性能优化：通过 Map 缓存（m.statement），在实际执行时直接根据原始 SQL 键取出格式化好的真实 SQL，减少字符串拼接开销。
 func (m *dbMeta) initStatement() {
+	// 查询所有处于“维持状态”（被打开但已删除的文件）的文件长度。
 	m.statement["SELECT length FROM node WHERE inode IN (SELECT inode FROM sustained)"] =
 		fmt.Sprintf("SELECT length FROM %snode WHERE inode IN (SELECT inode FROM %ssustained)", m.tablePrefix, m.tablePrefix)
+	// 原子更新文件系统的总 Inode 数量和总已用空间大小。
 	m.statement["update counter set value=value + ? where name='totalInodes'"] =
 		fmt.Sprintf("update %scounter set value=value + ? where name='totalInodes'", m.tablePrefix)
 	m.statement["update counter set value= value + ? where name='usedSpace'"] =
 		fmt.Sprintf("update %scounter set value= value + ? where name='usedSpace'", m.tablePrefix)
+	// 数据块（Chunk）增量更新
+	// SQLite/PostgreSQL 语法
 	m.statement["update chunk set slices=slices || ? where inode=? AND indx=?"] =
 		fmt.Sprintf("update %schunk set slices=slices || ? where inode=? AND indx=?", m.tablePrefix)
+	// MySQL 语法
 	m.statement["update chunk set slices=concat(slices, ?) where inode=? AND indx=?"] =
 		fmt.Sprintf("update %schunk set slices=concat(slices, ?) where inode=? AND indx=?", m.tablePrefix)
+
+	// 数据块引用计数管理
 	m.statement["update chunk_ref set refs=refs+1 where chunkid = ? AND size = ?"] =
 		fmt.Sprintf("update %schunk_ref set refs=refs+1 where chunkid = ? AND size = ?", m.tablePrefix)
 	m.statement["update chunk_ref set refs=refs-1 where chunkid=? AND size=?"] =
 		fmt.Sprintf("update %schunk_ref set refs=refs-1 where chunkid=? AND size=?", m.tablePrefix)
+
+	// 实时更新目录配额以及用户/组配额。
 	m.statement["update dir_quota set used_space=used_space+?, used_inodes=used_inodes+? where inode=?"] =
 		fmt.Sprintf("update %sdir_quota set used_space=used_space+?, used_inodes=used_inodes+? where inode=?", m.tablePrefix)
 	m.statement["update user_group_quota set used_space=used_space+?, used_inodes=used_inodes+? where qtype=? and qkey=?"] =
 		fmt.Sprintf("update %suser_group_quota set used_space=used_space+?, used_inodes=used_inodes+? where qtype=? and qkey=?", m.tablePrefix)
 
+	// Upsert（存在即更新）逻辑处理
 	m.statement[`
 			 INSERT INTO chunk (inode, indx, slices)
 			 VALUES (?, ?, ?)
@@ -413,43 +456,54 @@ func (m *dbMeta) initStatement() {
 	m.statement["edge.type"] = fmt.Sprintf("%sedge.type", m.tablePrefix)
 	m.statement["edge.*"] = fmt.Sprintf("%sedge.*", m.tablePrefix)
 	m.statement["node.*"] = fmt.Sprintf("%snode.*", m.tablePrefix)
+
+	// 在初始化引用计数记录时，如果记录已存在则不进行任何操作，避免报错。
 	m.statement[`INSERT INTO chunk_ref (chunkid, size, refs) VALUES (?,?,?) ON CONFLICT DO NOTHING`] =
 		fmt.Sprintf(`INSERT INTO %schunk_ref (chunkid, size, refs) VALUES (?,?,?) ON CONFLICT DO NOTHING`, m.tablePrefix)
 	m.statement[`INSERT IGNORE INTO chunk_ref (chunkid, size, refs) VALUES (?,?,?)`] =
 		fmt.Sprintf(`INSERT IGNORE INTO %schunk_ref (chunkid, size, refs) VALUES (?,?,?)`, m.tablePrefix)
 }
 
+// newSQLMeta 函数是 JuiceFS 中用于初始化 关系型数据库（SQL） 元数据引擎的具体实现。它支持 MySQL、PostgreSQL 和 SQLite。
+// 核心任务是：解析数据库连接参数、优化数据库驱动配置、建立连接池，并最终创建一个 dbMeta 实例。
 func newSQLMeta(driver, addr string, conf *Config) (Meta, error) {
 	var searchPath string
-
+	// 将地址切分为 基础URL 和 查询字符串（?后面的参数）
 	baseUrl, queryStr, _ := strings.Cut(addr, "?")
 	var query url.Values
 	var err error
+	// 解析查询参数为 Key-Value 映射
 	query, err = url.ParseQuery(queryStr)
 	if err != nil {
 		return nil, err
 	}
+	// 这部分代码从 URI 参数中提取性能调优参数。extractCustomConfig 会从 query 中寻找对应的键，如果不存在则使用默认值。
 	var vOpenConns, vIdleConns, vIdleTime, vLifeTime int
+	// max_open_conns: 最大开启连接数
 	if vOpenConns, err = extractCustomConfig(&query, "max_open_conns", 0); err != nil {
 		return nil, err
 	}
+	// max_idle_conns: 最大闲置连接数，默认设为 CPU 核心数的 2 倍
 	if vIdleConns, err = extractCustomConfig(&query, "max_idle_conns", runtime.GOMAXPROCS(-1)*2); err != nil {
 		return nil, err
 	}
+	// max_idle_time: 连接最大闲置时间（秒），默认 300 秒
 	if vIdleTime, err = extractCustomConfig(&query, "max_idle_time", 300); err != nil {
 		return nil, err
 	}
+	// max_life_time: 连接最大生存时间（秒）
 	if vLifeTime, err = extractCustomConfig(&query, "max_life_time", 0); err != nil {
 		return nil, err
 	}
 	var tablePrefix string
+	// JuiceFS 允许在同一个数据库里通过前缀区分不同的文件系统。
 	if tablePrefix, err = extractCustomConfig(&query, "table_prefix", ""); err != nil {
 		return nil, err
 	}
 	if tablePrefix == "" {
-		tablePrefix = "jfs_"
+		tablePrefix = "jfs_" // 默认前缀为 jfs_
 	} else {
-		tablePrefix = "jfs_" + tablePrefix + "_"
+		tablePrefix = "jfs_" + tablePrefix + "_" // 自定义前缀格式为 jfs_xxx_
 	}
 
 	if driver == "sqlite3" {
@@ -487,9 +541,12 @@ func newSQLMeta(driver, addr string, conf *Config) (Meta, error) {
 	}
 
 	// escaping is not necessary for mysql password https://github.com/go-sql-driver/mysql#password
+	// MySQL 兼容性处理
 	if driver == "mysql" && setTransactionIsolation != nil {
+		// 特殊处理 MySQL 密码中的特殊字符（防止因转义导致解析失败）
 		addr = recoveryMysqlPwd(addr)
 		var err error
+		// 设置事务隔离级别（通常为 Repeatable Read 或 Read Committed）
 		if addr, err = setTransactionIsolation(addr); err != nil {
 			return nil, err
 		}
@@ -498,11 +555,13 @@ func newSQLMeta(driver, addr string, conf *Config) (Meta, error) {
 	if driver == "sqlite3" {
 		DirBatchNum["db"] = 4096 // SQLITE_MAX_VARIABLE_NUMBER limit
 	}
-
+	// 创建数据库引擎 (XORM)
+	// JuiceFS 使用 XORM 作为数据库访问层。
 	engine, err := xorm.NewEngine(driver, addr)
 	if err != nil {
 		return nil, fmt.Errorf("unable to use data source %s: %s", driver, err)
 	}
+	// 根据 JuiceFS 的日志级别同步设置数据库引擎的日志输出级别
 	switch logger.Level { // make xorm less verbose
 	case logrus.TraceLevel:
 		engine.SetLogLevel(log.LOG_DEBUG)
@@ -516,12 +575,15 @@ func newSQLMeta(driver, addr string, conf *Config) (Meta, error) {
 		engine.SetLogLevel(log.LOG_OFF)
 	}
 	start := time.Now()
+	// 尝试连接数据库
 	if err = engine.Ping(); err != nil {
 		return nil, fmt.Errorf("ping database: %s", err)
 	}
+	// 如果连接延迟超过 5ms，发出警告。元数据延迟对文件系统性能影响极大！
 	if time.Since(start) > time.Millisecond*5 {
 		logger.Warnf("The latency to database is too high: %s", time.Since(start))
 	}
+	// 应用连接池设置与前缀映射
 	if searchPath != "" {
 		engine.SetSchema(searchPath)
 	}
@@ -533,14 +595,17 @@ func newSQLMeta(driver, addr string, conf *Config) (Meta, error) {
 	}
 	engine.DB().SetMaxIdleConns(vIdleConns)
 	engine.DB().SetConnMaxIdleTime(time.Second * time.Duration(vIdleTime))
+	// 设置 XORM 的表名映射器，自动为所有 SQL 表名加上之前生成的 tablePrefix
 	engine.SetTableMapper(prefixMapper{mapper: engine.GetTableMapper(), prefix: tablePrefix})
+	// 初始化 dbMeta 实例
 	m := &dbMeta{
-		baseMeta:    newBaseMeta(addr, conf),
-		db:          engine,
-		statement:   make(map[string]string),
+		baseMeta:    newBaseMeta(addr, conf), // 初始化基础元数据结构
+		db:          engine,                  // 注入数据库引擎
+		statement:   make(map[string]string), // 预留 SQL 语句缓存
 		tablePrefix: tablePrefix,
 	}
-	m.initStatement()
+	m.initStatement() // 初始化 SQL 语句缓存（为了不同数据库方言的兼容性）
+	// 为了避免频繁创建和销毁数据库会话，使用了 sync.Pool。
 	m.spool = &sync.Pool{
 		New: func() interface{} {
 			s := engine.NewSession()
@@ -554,10 +619,12 @@ func newSQLMeta(driver, addr string, conf *Config) (Meta, error) {
 	return m, nil
 }
 
+// 文件系统卸载（umount）或进程退出流程中的重要一步，负责断开与数据库的物理连接。
 func (m *dbMeta) Shutdown() error {
 	return m.db.Close()
 }
 
+// 获取当前元数据存储引擎的规范化名称。JuiceFS 需要根据引擎名称来决定执行哪些数据库特定的优化逻辑（例如 MySQL 和 Postgres 的分页语法不同）
 func (m *dbMeta) Name() string {
 	name := m.db.DriverName()
 	if name == "pgx" {
@@ -573,7 +640,13 @@ func (m *dbMeta) doDeleteSlice(id uint64, size uint32) error {
 	})
 }
 
+// 基于 xorm 框架提供的能力，确保 Go 语言定义的结构体（Struct）与数据库中的物理表保持一致
 func (m *dbMeta) syncTable(beans ...interface{}) error {
+	// 调用底层 xorm 引擎的 Sync2 方法
+	// Sync2 是 xorm 的高级同步工具。它会：
+	// 检查表是否存在，不存在则创建。
+	// 检查字段是否存在，不存在则新增（Add Column）
+	// 检查索引是否存在，不存在则创建或更新。 注意：出于数据安全考虑，Sync2 通常只增不删，即它不会删除数据库中多余的列。
 	err := m.db.Sync2(beans...)
 	if err != nil && strings.Contains(err.Error(), "Duplicate key") {
 		err = nil
@@ -581,44 +654,68 @@ func (m *dbMeta) syncTable(beans ...interface{}) error {
 	return err
 }
 
+// 初始化并维护所有必需的数据库表结构
 func (m *dbMeta) syncAllTables() error {
+	// setting: 存储文件系统的全局配置（如前面提到的 Format JSON）。
+	// counter: 核心计数器表（发号器），用于生成唯一的 Inode ID、Chunk ID 等。
 	if err := m.syncTable(new(setting), new(counter)); err != nil {
 		return fmt.Errorf("create table setting, counter: %s", err)
 	}
+	// edge: 存储目录项（Dentry）。它维护了父目录 Inode、文件名与子 Inode 之间的映射关系，构成了文件系统的树状结构。
 	if err := m.syncTable(new(edge)); err != nil {
 		return fmt.Errorf("create table edge: %s", err)
 	}
+	// node: 存储 Inode 的元数据（如权限、大小、UID/GID、时间戳等）
+	// symlink: 专门存储符号链接的路径目标。
+	// xattr: 存储文件的扩展属性（Extended Attributes）。
 	if err := m.syncTable(new(node), new(symlink), new(xattr)); err != nil {
 		return fmt.Errorf("create table node, symlink, xattr: %s", err)
 	}
+	// chunk: 记录文件被切分后的数据块信息。
+	// sliceRef: 记录数据分片（Slice）的引用计数。
+	// delslices: 存储待清理的无效数据块，由后台任务异步从对象存储中删除。
 	if err := m.syncTable(new(chunk), new(sliceRef), new(delslices)); err != nil {
 		return fmt.Errorf("create table chunk, chunk_ref, delslices: %s", err)
 	}
+	// session2: 管理客户端会话，支持分布式锁和状态追踪。
+	// sustained: 记录那些虽然被删除但在某些会话中仍被打开的文件（解决“删除正在读取的文件”问题）。
+	// delfile: 记录已删除待回收的文件信息。
 	if err := m.syncTable(new(session2), new(sustained), new(delfile)); err != nil {
 		return fmt.Errorf("create table session2, sustaind, delfile: %s", err)
 	}
+	// flock / plock: 存储 POSIX 建议锁（Advisory Locks）和记录锁（POSIX record locks）。
+	// dirQuota / userGroupQuota: 存储目录配额、用户配额及组配额的阈值和当前用量。
 	if err := m.syncTable(new(flock), new(plock), new(dirQuota), new(userGroupQuota)); err != nil {
 		return fmt.Errorf("create table flock, plock, dirQuota, userGroupQuota: %s", err)
 	}
+	// dirStats: 缓存目录的统计信息（递归文件数、总容量等）。
 	if err := m.syncTable(new(dirStats)); err != nil {
 		return fmt.Errorf("create table dirStats: %s", err)
 	}
+	// detachedNode: 存储由于某些异常操作（如非法移动）而脱离树结构的孤立节点。
 	if err := m.syncTable(new(detachedNode)); err != nil {
 		return fmt.Errorf("create table detachedNode: %s", err)
 	}
+	// acl: 存储 POSIX Access Control Lists 信息。
 	if err := m.syncTable(new(acl)); err != nil {
 		return fmt.Errorf("create table acl: %s", err)
 	}
+	// delegationToken: 存储用于 Hadoop/Kerberos 认证的委托令牌。
 	if err := m.syncTable(new(delegationToken)); err != nil {
 		return fmt.Errorf("create table delegationToken: %s", err)
 	}
 	return nil
 }
 
+// 负责初始化或更新文件系统的元数据结构。当用户执行 juicefs format 命令时，底层调用的就是这个方法
 func (m *dbMeta) doInit(format *Format, force bool) error {
+	// 调用底层 ORM（xorm）同步数据库表结构。
+	// 它会检查数据库中是否已经存在 node, setting, counter 等表，不存在则创建，字段不一致则修改。
 	if err := m.syncAllTables(); err != nil {
 		return err
 	}
+	// 尝试从 setting 表中读取名为 "format" 的记录。
+	// 如果 ok 为 true，说明该数据库已经格式化过，正在进行的是“更新配置”操作；如果为 false，则是一个全新的文件系统。
 	var s = setting{Name: "format"}
 	var ok bool
 	err := m.simpleTxn(Background(), func(ses *xorm.Session) (err error) {
@@ -628,66 +725,76 @@ func (m *dbMeta) doInit(format *Format, force bool) error {
 	if err != nil {
 		return err
 	}
-
+	// 处理已存在的文件系统 (升级逻辑)
 	if ok {
 		var old Format
+		// 解析数据库中现有的旧配置
 		err = json.Unmarshal([]byte(s.Value), &old)
 		if err != nil {
 			return fmt.Errorf("json: %s", err)
 		}
+		// 检查目录统计(DirStats)开关是否从关变开
 		if !old.DirStats && format.DirStats {
 			// remove dir stats as they are outdated
-			_, err = m.db.Where("TRUE").Delete(new(dirStats))
+			_, err = m.db.Where("TRUE").Delete(new(dirStats)) // 清空旧的统计表，因为它们已过时
 			if err != nil {
 				return errors.Wrap(err, "drop table dirStats")
 			}
 		}
+		// 检查用户/组配额(UserGroupQuota)开关是否从关变开
 		if !old.UserGroupQuota && format.UserGroupQuota {
 			// remove user group quota as they are outdated
-			_, err = m.db.Where("TRUE").Delete(new(userGroupQuota))
+			_, err = m.db.Where("TRUE").Delete(new(userGroupQuota)) // 清空旧配额表
 			if err != nil {
 				return errors.Wrap(err, "drop table userGroupQuota")
 			}
 		}
+		// 比较新旧 Format 配置是否冲突（例如 BlockSize 不能改）
 		if err = format.update(&old, force); err != nil {
 			return errors.Wrap(err, "update format")
 		}
 	}
-
+	// 将最新的 Format 对象序列化为 JSON
 	data, err := json.MarshalIndent(format, "", "")
 	if err != nil {
 		return fmt.Errorf("json: %s", err)
 	}
-
+	// 赋值给内存中的 meta 对象
 	m.fmt = format
 	n := &node{
-		Type:   TypeDirectory,
-		Nlink:  2,
-		Length: 4 << 10,
-		Parent: RootInode,
+		Type:   TypeDirectory, // 节点类型为目录
+		Nlink:  2,             // 初始链接数为 2（. 和父目录）
+		Length: 4 << 10,       // 目录默认大小 4KB
+		Parent: RootInode,     // 父节点指向 RootInode
 	}
 	now := time.Now().UnixNano()
+	// // 初始化三个时间戳为当前时间
 	n.setAtime(now)
 	n.setMtime(now)
 	n.setCtime(now)
+	// 接下来的操作被封装在 m.txn 事务中，确保要么全部成功，要么全部回滚。
 	return m.txn(func(s *xorm.Session) error {
+		// 如果配置了回收站保留天数，就在数据库中创建一个专门的回收站目录节点。
 		if format.TrashDays > 0 {
+			// 查询回收站 Inode 是否已存在
 			ok2, err := s.ForUpdate().Get(&node{Inode: TrashInode})
 			if err != nil {
 				return err
 			}
 			if !ok2 {
-				n.Inode = TrashInode
-				n.Mode = 0555
+				n.Inode = TrashInode // 设置特定的回收站 Inode 编号
+				n.Mode = 0555        // 权限设为 r-xr-xr-x
 				if err = mustInsert(s, n); err != nil {
 					return err
-				}
+				} // 插入回收站节点
 			}
 		}
 		if ok {
+			// 如果是旧系统，执行 Update 操作更新 format JSON
 			_, err = s.Update(&setting{"format", string(data)}, &setting{Name: "format"})
 			return err
 		} else {
+			// 如果是新系统，执行 Insert 操作插入 format 记录
 			var set = &setting{"format", string(data)}
 			if n, err := s.Insert(set); err != nil {
 				return err
@@ -695,16 +802,16 @@ func (m *dbMeta) doInit(format *Format, force bool) error {
 				return fmt.Errorf("format is not inserted")
 			}
 		}
-
+		//  设置 Inode 编号为 1 (Root)
 		n.Inode = RootInode
-		n.Mode = 0777
+		n.Mode = 0777 // 根目录权限全开
 		var cs = []counter{
-			{"nextInode", 2}, // 1 is root
-			{"nextChunk", 1},
-			{"nextSession", 0},
-			{"usedSpace", 0},
-			{"totalInodes", 0},
-			{"nextCleanupSlices", 0},
+			{"nextInode", 2},         // 1 is root // 下一个分配的 Inode 从 2 开始
+			{"nextChunk", 1},         // 下一个 Chunk ID 从 1 开始
+			{"nextSession", 0},       // 会话 ID 从 0 开始
+			{"usedSpace", 0},         // 初始已用空间为 0
+			{"totalInodes", 0},       // 初始 Inode 总数为 0
+			{"nextCleanupSlices", 0}, // 清理扫描发号器
 		}
 		return mustInsert(s, n, &cs)
 	})
@@ -733,6 +840,8 @@ func (m *dbMeta) Reset() error {
 		&flock{}, &plock{}, &dirStats{}, &dirQuota{}, &userGroupQuota{}, &detachedNode{}, &acl{}, &delegationToken{})
 }
 
+// 主要任务是从数据库中读取存储的 JSON 格式配置信息
+// 该方法返回读取到的字节数组 data 和可能出现的错误 err
 func (m *dbMeta) doLoad() (data []byte, err error) {
 	err = m.simpleTxn(Background(), func(ses *xorm.Session) error {
 		if ok, err := ses.IsTableExist(&setting{}); err != nil {

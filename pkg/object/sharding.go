@@ -212,6 +212,8 @@ func (s *sharded) CompleteUpload(ctx context.Context, key string, uploadID strin
 	return s.pick(key).CompleteUpload(ctx, key, uploadID, parts)
 }
 
+// 实现了**对象存储的分片（Sharding）**初始化。它的核心目的是通过将数据分布到多个不同的桶（Bucket）或终端（Endpoint）中，来规避单个对象存储桶的 QPS 限制或容量限制，从而大幅提升系统的横向扩展能力。
+// 根据参数 shards（分片数量），创建一个长度为 shards 的切片 stores。用于存放每一个独立的分片存储实例。
 func NewSharded(name, endpoint, ak, sk, token string, shards int) (ObjectStorage, error) {
 	stores := make([]ObjectStorage, shards)
 	var err error
@@ -220,6 +222,8 @@ func NewSharded(name, endpoint, ak, sk, token string, shards int) (ObjectStorage
 		if strings.HasSuffix(ep, "%!(EXTRA int=0)") {
 			return nil, fmt.Errorf("can not generate different endpoint using %s", endpoint)
 		}
+		// 创建子存储实例
+		// 每个分片都是一个完整的、独立运行的 ObjectStorage 实例。
 		stores[i], err = CreateStorage(name, ep, ak, sk, token)
 		if err != nil {
 			return nil, err

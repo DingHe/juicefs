@@ -494,21 +494,28 @@ func genFuseOpt(c *cli.Context, name string) string {
 	return fuseOpt
 }
 
+// 主要作用是：确保指定的挂载点（Mount Point）目录状态正常，并且当前进程拥有足够的权限。
 func prepareMp(mp string) {
+	// 如果定义了 CSI（容器存储接口）的通信路径，说明是在 Kubernetes 容器环境下运行，挂载点通常由容器运行时处理，直接跳过此准备逻辑。
 	if csiCommPath != "" {
 		return
 	}
 	var fi os.FileInfo
 	var ino uint64
+	// 尝试获取挂载点目录的信息（Stat）
+	// 设置 3 秒超时是为了处理“僵死挂载点”。如果底层文件系统挂了，Stat 会无限期阻塞。通过超时可以检测出这种破损状态。
 	err := utils.WithTimeout(context.TODO(), func(context.Context) error {
 		var err error
 		fi, err = os.Stat(mp)
 		return err
 	}, time.Second*3)
+	// 如果挂载点不存在且路径不含冒号（即本地路径）
 	if !strings.Contains(mp, ":") && err != nil {
+		// 尝试递归创建该目录。
 		err2 := utils.WithTimeout(context.TODO(), func(context.Context) error {
 			return os.MkdirAll(mp, 0777)
 		}, time.Second*3)
+		// 如果提示“文件已存在”但之前的 Stat 却报错，或者操作超时，说明该目录是一个破损的挂载点（例如之前挂载未成功清理导致“Transport endpoint is not connected”）
 		if err2 != nil {
 			if os.IsExist(err2) || strings.Contains(err2.Error(), "timeout after 3s") {
 				// a broken mount point, umount it
@@ -519,6 +526,7 @@ func prepareMp(mp string) {
 			}
 		}
 	} else if err == nil {
+		// 如果 Stat 成功了，但发现 Inode ID 极小且大小为 0（异常情况），判断其为破损残留，同样执行强制卸载。
 		ino, _ = utils.GetFileInode(mp)
 		if ino <= uint64(meta.RootInode) && fi.Size() == 0 {
 			// a broken mount point, umount it
@@ -526,7 +534,7 @@ func prepareMp(mp string) {
 			_ = doUmount(mp, true)
 		}
 	}
-
+	// 如果是 root 用户，默认拥有最高权限，后续的读写/归属权校验不再需要。
 	if os.Getuid() == 0 {
 		return
 	}
@@ -534,6 +542,7 @@ func prepareMp(mp string) {
 		return
 	}
 	switch runtime.GOOS {
+	// 检查挂载点目录的 Owner。如果目录不属于当前用户，直接退出并报错。
 	case "darwin":
 		if fi, err := os.Stat(mp); err == nil {
 			if st, ok := fi.Sys().(*syscall.Stat_t); ok {
@@ -542,6 +551,7 @@ func prepareMp(mp string) {
 				}
 			}
 		}
+	// 通过创建一个名为 .test 的临时文件来测试是否有写权限。如果没有权限（EPERM/EROFS），则报错。这是为了防止挂载后因权限不足无法正常写入数据。
 	case "linux":
 		f, err := os.CreateTemp(mp, ".test")
 		if err != nil && (os.IsPermission(err) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EROFS)) {
@@ -835,23 +845,35 @@ func increaseRlimit() {
 	}
 }
 
+// installHandler 函数扮演着“信号指挥官”的角色。它的主要职责是监听操作系统的信号（如 Ctrl+C、终端关闭或平滑重启信号），并确保在退出前将内存中的缓存数据安全地刷入存储，防止数据丢失。
 func installHandler(m meta.Meta, mp string, v *vfs.VFS, blob object.ObjectStorage) {
 	// Go will catch all the signals
+	// 忽略管道破裂信号，防止进程因 Socket 读写中断意外退出
 	signal.Ignore(syscall.SIGPIPE)
+	// 创建一个缓冲区为 10 的信号通道
 	signalChan := make(chan os.Signal, 10)
+	// 注册监听三种信号：
+	// SIGTERM (默认终止), SIGINT (Ctrl+C), SIGHUP (终端挂起/平滑重启标志)
 	signal.Notify(signalChan, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	go func() {
 		for {
+			// 阻塞等待信号
 			sig := <-signalChan
 			logger.Infof("Received signal %s, exiting...", sig.String())
+			// SIGHUP 是 JuiceFS 热接管/热重启的关键触发点：
 			if sig == syscall.SIGHUP {
+				// 定义状态保存文件路径
 				path := fmt.Sprintf("/tmp/state%d.json", os.Getppid())
+				// 第一次 Flush：尝试将内存中所有待写数据持久化
 				if err := v.FlushAll(""); err == nil {
+					// 关闭 FUSE 会话，停止接收新的请求
 					fuse.Shutdown()
+					// 第二次 Flush：将当前所有打开的文件句柄状态保存到 state 文件
 					err = v.FlushAll(path)
 					if err != nil {
 						logger.Fatalf("flush buffered data failed: %s", err)
 					}
+					// 同步元数据会话状态到数据库
 					m.FlushSession()
 					object.Shutdown(blob)
 					logger.Warnf("exit with code 1")
@@ -861,46 +883,61 @@ func installHandler(m meta.Meta, mp string, v *vfs.VFS, blob object.ObjectStorag
 					continue
 				}
 			}
+			// 为了防止程序在退出时因为某些 IO 阻塞导致死锁（从而一直占着挂载点），JuiceFS 设置了一个 30 秒的“自杀开关”：
 			go func() {
 				time.Sleep(time.Second * 30)
 				if err := v.FlushAll(""); err != nil {
 					logger.Errorf("flush all: %s", err)
 				}
+				// 如果 30 秒还没正常卸载完毕，记录错误并强制自杀退出
 				logger.Errorf("exit after receiving signal %s, but umount does not finish in 30 seconds, force exit", sig)
 				os.Exit(meta.UmountCode)
 			}()
+			// 在后台启动卸载（umount）逻辑。一旦卸载成功，内核会通知 FUSE 进程，从而引发程序的正常链式退出。
 			go func() { _ = doUmount(mp, true) }()
 		}
 	}()
 }
+
+// 核心职责是：以“父子进程”模式启动并监控挂载进程。
+// 简单来说，当你运行 juicefs mount 时，当前进程会变成一个“监控器”（父进程），它通过 launchMount 创建一个子进程来执行真正的挂载逻辑。如果子进程崩溃，父进程负责尝试重启它，并处理信号传递。
 func launchMount(c *cli.Context, mp string, conf *vfs.Config) error {
+	// 提高进程可打开的文件句柄上限（ulimit -n）
 	increaseRlimit()
+	// 将 OOM Killer 分数设为最低，防止系统因内存不足优先杀掉挂载进程
 	utils.AdjustOOMKiller(-1000)
+	// 设置 IO 刷新策略，确保数据持久化
 	utils.SetIOFlusher()
 
 	if c.Bool("disable-transparent-hugepage") {
+		// 如果用户指定，禁用透明大页（THP），减少某些场景下的内存管理延迟
 		utils.DisableTHP()
 	}
-
+	// 如果发现已存在旧挂载点且支持平滑重启，则执行平滑关闭
 	if canShutdownGracefully(mp, conf) {
 		shutdownGraceful(mp)
 	}
+	// 设置环境变量，告知子进程通信地址
 	os.Setenv("_FUSE_FD_COMM", serverAddress)
+	// 启动一个 Unix Domain Socket 服务，用于在进程间传递 FUSE 的文件描述符（fd）
 	serveFuseFD(serverAddress)
+	// 退出时删除 Socket 文件
 	defer os.Remove(serverAddress)
-
+	// 获取当前 juicefs 二进制文件的路径，用于后续通过 exec 重新拉起子进程
 	path, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("find executable: %s", err)
 	}
 	start := time.Now()
 	for attempt := 0; ; attempt++ {
+		// 如果 10 秒内连续失败 3 次，则认为环境有致命错误，彻底放弃
 		if attempt == 3 && time.Since(start) < time.Second*10 {
 			return fmt.Errorf("fail 3 times in %s, give up", time.Since(start))
 		}
 		// For volcengine VKE serverless container, no umount before mount when
 		// `JFS_NO_UMOUNT` environment provided
 		noUmount := os.Getenv("JFS_NO_UMOUNT")
+		// 如果不是第一次尝试且未禁止卸载，先尝试强制卸载旧挂载点，防止目录被占用
 		if fuseFd == 0 && (attempt > 0 || noUmount == "0") {
 			_ = doUmount(mp, true)
 		}
@@ -911,6 +948,7 @@ func launchMount(c *cli.Context, mp string, conf *vfs.Config) error {
 		}
 
 		mountPid = 0
+		// 使用完全相同的参数再次运行 juicefs
 		cmd := exec.Command(path, os.Args[1:]...)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
@@ -923,7 +961,7 @@ func launchMount(c *cli.Context, mp string, conf *vfs.Config) error {
 		}
 		os.Unsetenv("_FUSE_STATE_PATH")
 		mountPid = cmd.Process.Pid
-
+		// 如果有人给父进程发信号（如 Ctrl+C），父进程要把这个信号“转发”给子进程。
 		notInCSI := os.Getenv("JFS_SUPER_COMM") == ""
 		signalChan := make(chan os.Signal, 10)
 		if notInCSI {
@@ -943,8 +981,11 @@ func launchMount(c *cli.Context, mp string, conf *vfs.Config) error {
 		}
 
 		ctx, cancel := context.WithCancel(context.TODO())
+		// 启动看门狗协程，监控挂载点状态
 		go watchdog(ctx, mp)
+		// 父进程在此阻塞，等待子进程退出
 		err = cmd.Wait()
+		// 子进程退出后，停止看门狗
 		cancel()
 		if notInCSI {
 			signal.Stop(signalChan)
@@ -954,9 +995,11 @@ func launchMount(c *cli.Context, mp string, conf *vfs.Config) error {
 			return nil
 		} else {
 			var exitError *exec.ExitError
+			// 检查是否是由于用户手动 umount 导致的退出
 			if ok := errors.As(err, &exitError); ok {
 				if waitStatus, ok := exitError.Sys().(syscall.WaitStatus); ok && waitStatus.ExitStatus() == meta.UmountCode {
 					logger.Errorf("received umount exit code")
+					// 执行最后的清理并彻底退出
 					_ = doUmount(mp, true)
 					return nil
 				}
@@ -1018,10 +1061,13 @@ func parseUIDGID(input string, defaultUid uint32, defaultGid uint32) (uint32, ui
 	return uid, gid
 }
 
+// mountMain 函数是进入挂载运行状态前的最后一道关卡。它的核心职责是：从命令行解析 VFS 相关的性能参数，校验内核兼容性，处理用户权限映射（Squash），并最终启动 FUSE 服务。
 func mountMain(v *vfs.VFS, c *cli.Context) {
+	// 如果是 root 用户运行，尝试禁用 Linux 的 updatedb
 	if os.Getuid() == 0 {
 		disableUpdatedb()
 	}
+	// 将用户通过命令行传入的缓存时间（如 1s）转换并存入配置对象。这些参数决定了内核在多长时间内不再询问 JuiceFS 客户端而直接使用本地缓存。
 	conf := v.Conf
 	conf.AttrTimeout = utils.Duration(c.String("attr-cache"))
 	conf.EntryTimeout = utils.Duration(c.String("entry-cache"))
@@ -1030,26 +1076,35 @@ func mountMain(v *vfs.VFS, c *cli.Context) {
 	conf.ReaddirCache = c.Bool("readdir-cache")
 	major, minor := utils.GetKernelVersion()
 	if conf.ReaddirCache {
+		// 逻辑：Readdir 缓存依赖属性缓存
 		if conf.AttrTimeout == 0 {
 			logger.Warnf("readdir-cache is enabled without attr-cache, it's performance may be affected")
 		}
+		// 逻辑：Linux 内核 4.20 之后才较好地支持目录项缓存
 		if major < 4 || (major == 4 && minor < 20) {
 			logger.Warnf("readdir-cache requires kernel version 4.20 or higher, current version: %d.%d", major, minor)
 		}
+		// 逻辑：分布式一致性预警
 		if conf.Meta.SkipDirMtime > 0 {
 			logger.Warnf("When both readdir-cache and skip-dir-mtime are enabled, ignoring mtime may disable readdir refreshes on other nodes")
 		}
 	}
+	// 逻辑：负向缓存（文件不存在的缓存）在旧内核中可能导致并发 mkdir 失败
 	if conf.NegEntryTimeout > 0 && (major < 5 || (major == 5 && minor < 11)) {
 		logger.Warnf("On kernel versions below 5.11 (current: %d.%d), negative-entry-cache may cause concurrent check-then-create operations (e.g. mkdir -p) to fail in a distributed environment", major, minor)
 	}
+	// 决定是否在内核中进行权限检查。开启此项通常是为了让 JuiceFS 在应用层而非内核层处理更复杂的权限逻辑。
 	conf.NonDefaultPermission = c.Bool("non-default-permission")
 	rootSquash := c.String("root-squash")
 	allSquash := c.String("all-squash")
 	if allSquash != "" || rootSquash != "" {
+		// 获取系统中 nobody 用户的 ID
 		nobodyUid, nobodyGid := getNobodyUIDGID()
 		// all-squash takes precedence over root-squash
+		// 将所有访问者的请求都视为同一个匿名用户，常用于简化共享权限。
+		// 禁止以 root 身份操作远程文件系统，将 root 映射为普通匿名用户，提升安全性。
 		if allSquash != "" {
+			// 必须关闭内核权限检查，否则映射无法生效
 			conf.NonDefaultPermission = true // disable kernel permission check
 			uid, gid := parseUIDGID(allSquash, nobodyUid, nobodyGid)
 			conf.AllSquash = &vfs.AnonymousAccount{Uid: uid, Gid: gid}
@@ -1061,9 +1116,9 @@ func mountMain(v *vfs.VFS, c *cli.Context) {
 		}
 	}
 	logger.Infof("Mounting volume %s at %s ...", conf.Format.Name, conf.Meta.MountPoint)
+	// 真正的挂载点生命线。它会启动 FUSE 通信循环，挂接内核的请求流。
 	err := fuse.Serve(v, c.String("o"), c.Bool("enable-xattr"), c.Bool("enable-ioctl"))
 	if err != nil {
 		logger.Fatalf("fuse: %s", err)
 	}
 }
-

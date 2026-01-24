@@ -70,30 +70,47 @@ func checkInodeName(name string) syscall.Errno {
 	return 0
 }
 
+// engine 接口定义了 JuiceFS 元数据引擎必须实现的所有底层操作。
+// JuiceFS 最大的特点是“插件化”的元数据存储，它支持 Redis、MySQL、TiKV、PostgreSQL 等多种数据库。为了让上层逻辑（如 baseMeta）不需要关心底层到底是用 Redis 还是 MySQL，JuiceFS 定义了这个 engine 接口。
+// 解耦：将文件系统的逻辑（如权限检查、配额计算）与底层存储的物理操作（如 SQL 执行、Redis 命令发送）分离。
+// 抽象：它把复杂的文件系统操作（如 Rename）抽象成一系列原子性的数据库操作。
+// 多实现：任何数据库只要实现了这个接口里的所有方法，就可以作为 JuiceFS 的元数据存储引擎。
 type engine interface {
 	// Get the value of counter name.
+	// 获取指定计数器的当前值（如文件总数）
 	getCounter(name string) (int64, error)
 	// Increase counter name by value. Do not use this if value is 0, use getCounter instead.
+	// 原子性地增加计数器。
 	incrCounter(name string, value int64) (int64, error)
 	// Set counter name to value if old <= value - diff.
+	// 比较并设置。如果旧值足够小（满足特定差值），则更新。常用于更新已用空间等统计信息。
 	setIfSmall(name string, value, diff int64) (bool, error)
+	// 在内存中更新空间和 Inode 的统计增量。
 	updateStats(space int64, inodes int64)
+	// 将内存中的统计增量刷新（持久化）到底层数据库。
 	doFlushStats()
-
+	// 从数据库加载文件系统的格式化配置。
 	doLoad() ([]byte, error)
-
+	// 客户端挂载时创建一个新会话，用于追踪客户端状态。
 	doNewSession(sinfo []byte, update bool) error
+	// 刷新当前会话的心跳，防止被判定为过期。
 	doRefreshSession() error
+	// 查找并清理过期（掉线）的客户端会话。
 	doFindStaleSessions(limit int) ([]uint64, error) // limit < 0 means all
 	doCleanStaleSession(sid uint64) error
+	// 初始化元数据数据库，写入文件系统的格式化信息（如块大小）。
 	doInit(format *Format, force bool) error
-
+	// 遍历所有 Chunk，常用于文件系统检查（fsck）
 	scanAllChunks(ctx Context, ch chan<- cchunk, bar *utils.Bar) error
 	doDeleteSustainedInode(sid uint64, inode Ino) error
+	// 查找已经删除但数据还未清理的文件。
 	doFindDeletedFiles(ts int64, limit int) (map[Ino]uint64, error) // limit < 0 means all
+	// 记录需要从对象存储中物理删除的数据量。
 	doDeleteFileData(inode Ino, length uint64)
+	// 物理清理对象存储中无用的 Slice。
 	doCleanupSlices(ctx Context, stats *cleanupSlicesStats)
 	doCleanupDelayedSlices(ctx Context, edge int64) (int, error)
+	// 物理清理对象存储中无用的 Slice。
 	doDeleteSlice(id uint64, size uint32) error
 
 	doCloneEntry(ctx Context, srcIno Ino, parent Ino, name string, ino Ino, attr *Attr, cmode uint8, cumask uint16, top bool) syscall.Errno
@@ -103,51 +120,71 @@ type engine interface {
 
 	doGetQuota(ctx Context, qtype uint32, key uint64) (*Quota, error)
 	// set quota, return true if there is no quota exists before
+	// 目录/用户/组配额的管理。
 	doSetQuota(ctx Context, qtype uint32, key uint64, quota *Quota) (created bool, err error)
 	doDelQuota(ctx Context, qtype uint32, key uint64) error
+	// 加载和持久化配额信息。
 	doLoadQuotas(ctx Context) (map[uint64]*Quota, map[uint64]*Quota, map[uint64]*Quota, error)
 	doFlushQuotas(ctx Context, quotas []*iQuota) error
-
+	// 获取或设置文件属性（权限、大小、时间戳等）。
 	doGetAttr(ctx Context, inode Ino, attr *Attr) syscall.Errno
 	doSetAttr(ctx Context, inode Ino, set uint16, sugidclearmode uint8, attr *Attr, oldAttr *Attr) syscall.Errno
+	// 在目录下根据文件名查找 Inode。
 	doLookup(ctx Context, parent Ino, name string, inode *Ino, attr *Attr) syscall.Errno
+	// 创建新节点（文件、设备、FIFO等）
 	doMknod(ctx Context, parent Ino, name string, _type uint8, mode, cumask uint16, path string, inode *Ino, attr *Attr) syscall.Errno
+	// 创建硬链接 / 删除文件。
 	doLink(ctx Context, inode, parent Ino, name string, attr *Attr) syscall.Errno
 	doUnlink(ctx Context, parent Ino, name string, attr *Attr, skipCheckTrash ...bool) syscall.Errno
+	// 删除目录。
 	doRmdir(ctx Context, parent Ino, name string, inode *Ino, attr *Attr, skipCheckTrash ...bool) syscall.Errno
+	// 批量删除条目，用于提升大规模删除时的性能。
 	doBatchUnlink(ctx Context, parent Ino, entries []*Entry, length *int64, space *int64, inodes *int64, userGroupQuotas *[]userGroupQuotaDelta, skipCheckTrash ...bool) (errno syscall.Errno)
+	// 读取符号链接指向的路径。
 	doReadlink(ctx Context, inode Ino, noatime bool) (int64, []byte, error)
+	// 读取目录下的文件列表。
 	doReaddir(ctx Context, inode Ino, plus uint8, entries *[]*Entry, limit int) syscall.Errno
+	// 重命名文件或目录（元数据引擎中最复杂的操作，涉及跨目录移动）
 	doRename(ctx Context, parentSrc Ino, nameSrc string, parentDst Ino, nameDst string, flags uint32, inode, tinode *Ino, attr, tattr *Attr) syscall.Errno
+	// 管理扩展属性。
 	doSetXattr(ctx Context, inode Ino, name string, value []byte, flags uint32) syscall.Errno
 	doRemoveXattr(ctx Context, inode Ino, name string) syscall.Errno
 	doRepair(ctx Context, inode Ino, attr *Attr) syscall.Errno
 	doTouchAtime(ctx Context, inode Ino, attr *Attr, ts time.Time) (bool, error)
+	// 读取特定 Chunk 索引下的所有数据块列表。
 	doRead(ctx Context, inode Ino, indx uint32) ([]*slice, syscall.Errno)
+	// 列出该文件所有的 Slice。
 	doList(ctx Context, inode Ino) ([]*slice, syscall.Errno)
+	// 写入一个 Slice 到指定的 Chunk。
 	doWrite(ctx Context, inode Ino, indx uint32, off uint32, slice Slice, mtime time.Time, numSlices *int, delta *dirStat, attr *Attr) syscall.Errno
+	// 截断文件大小。
 	doTruncate(ctx Context, inode Ino, flags uint8, length uint64, delta *dirStat, attr *Attr, skipPermCheck bool) syscall.Errno
+	// 预分配空间。
 	doFallocate(ctx Context, inode Ino, mode uint8, off uint64, size uint64, delta *dirStat, attr *Attr) syscall.Errno
+	// 数据碎片整理。当一个 Chunk 里的 Slice 太多时，通过此操作合并以优化性能。
 	doCompactChunk(inode Ino, indx uint32, origin []byte, ss []*slice, skipped int, pos uint32, id uint64, size uint32, delayed []byte) syscall.Errno
-
+	// 获取一个文件的所有父目录（用于处理多硬链接情况下的路径追踪）。
 	doGetParents(ctx Context, inode Ino) map[Ino]int
+	// 更新或获取目录的实时统计（递归大小、子文件数）
 	doUpdateDirStat(ctx Context, batch map[Ino]dirStat) error
 	// @trySync: try sync dir stat if broken or not existed
 	doGetDirStat(ctx Context, ino Ino, trySync bool) (*dirStat, syscall.Errno)
+	// 强制同步目录统计信息。
 	doSyncDirStat(ctx Context, ino Ino) (*dirStat, syscall.Errno)
 	doSyncVolumeStat(ctx Context) error
-
+	// 扫描回收站或待清理的任务。
 	scanTrashSlices(Context, trashSliceScan) error
 	scanPendingSlices(Context, pendingSliceScan) error
 	scanPendingFiles(Context, pendingFileScan) error
-
+	// 获取特定会话的详细信息。
 	GetSession(sid uint64, detail bool) (*Session, error)
-
+	// 处理 POSIX ACL（细粒度权限控制）
 	doSetFacl(ctx Context, ino Ino, aclType uint8, rule *aclAPI.Rule) syscall.Errno
 	doGetFacl(ctx Context, ino Ino, aclType uint8, aclId uint32, rule *aclAPI.Rule) syscall.Errno
 	cacheACLs(ctx Context) error
 
 	// kerberos delegation token
+	// 管理 Kerberos 的身份验证令牌。
 	doStoreToken(ctx Context, token []byte) (id uint32, st syscall.Errno)
 	doUpdateToken(ctx Context, id uint32, token []byte) syscall.Errno
 	doLoadToken(ctx Context, id uint32) (token []byte, st syscall.Errno)
@@ -155,7 +192,7 @@ type engine interface {
 	doListTokens(ctx Context) (tokens map[uint32][]byte, st syscall.Errno)
 
 	newDirHandler(inode Ino, plus bool, entries []*Entry) DirHandler
-
+	// 用于将元数据备份成 JSON/外部格式，或从备份中恢复。
 	dump(ctx Context, opt *DumpOption, ch chan<- *dumpedResult) error
 	load(ctx Context, typ int, opt *LoadOption, val proto.Message) error
 	prepareLoad(ctx Context, opt *LoadOption) error
@@ -262,43 +299,70 @@ func (symCache *symlinkCache) doClean() {
 	})
 }
 
-type baseMeta struct {
-	sync.Mutex
-	addr string
-	conf *Config
-	fmt  *Format
+// 在 JuiceFS 的架构中，baseMeta 是元数据管理的核心基础结构体。
+// 它并不直接实现特定的元数据引擎（如 Redis、MySQL 或 TiKV），而是作为一个抽象基类（Base Class），封装了所有元数据引擎通用的逻辑、状态管理、缓存、监控指标和并发控制。
+// 公共状态维护：存储文件系统的基本配置（Config）、格式化信息（Format）和根节点信息。
+// 生命周期与会话管理：管理客户端与元数据引擎的连接会话（Session）、挂载状态（umounting）以及后台任务的协调。
+// 并发与锁控：通过 txlocks 提供细粒度的悲观锁，减少在高并发事务中的冲突。
+// 本地缓存管理：维护打开的文件句柄（openfiles）、符号链接缓存、ACL 缓存等，以提升性能。
+// 资源回收与异步任务：管理待删除的数据块（Slices）、清理已删除的文件，以及处理数据压缩（Compaction）状态。
+// 配额与统计：实现目录、用户、组的配额（Quota）逻辑，并实时维护文件系统的统计信息（Stats）。
+//
 
-	root         Ino
-	txlocks      [nlocks]sync.Mutex // Pessimistic locks to reduce conflict
-	subTrash     internalNode
-	sid          uint64
-	of           *openfiles
+type baseMeta struct {
+	// 匿名嵌入的互斥锁，保护 baseMeta 自身的一些基本字段
+	sync.Mutex
+	// 元数据存储的地址（例如 redis://127.0.0.1:6379/1）
+	addr string
+	// 文件系统的配置项，包含挂载参数、超时时间等。
+	conf *Config
+	// 文件系统的格式化信息（如 BlockSize, Compression 等），在文件系统创建时确定。
+	fmt *Format
+	// 文件系统根节点的 Inode 编号（通常为 1）
+	root Ino
+	// 一个固定大小的互斥锁数组。
+	//用于在执行跨行/跨对象的事务时提供悲观锁，防止多个客户端同时操作相同特征的元数据导致频繁的事务冲突。
+	txlocks  [nlocks]sync.Mutex // Pessimistic locks to reduce conflict
+	subTrash internalNode
+	// 当前会话的 ID (Session ID)，用于标识唯一的客户端连接
+	sid uint64
+	// 管理当前所有被打开文件的句柄及其状态。
+	of *openfiles
+	// 记录已被删除但尚未完全从内存或存储中清理的 Inode。
 	removedFiles map[Ino]bool
-	compacting   map[uint64]bool
-	maxDeleting  chan struct{}
-	dslices      chan Slice // slices to delete
+	// 记录当前正在进行数据合并（Compaction）的 Chunk ID，防止重复处理。
+	compacting map[uint64]bool
+	// 限制并发删除任务数量的信号量通道。
+	maxDeleting chan struct{}
+	// 异步删除队列。当文件被删除时，其对应的数据块（Slice）会放入此通道，由后台任务清理对象存储。
+	dslices chan Slice // slices to delete
+	// 符号链接内容的本地缓存，避免频繁从数据库读取。
 	symlinks     *symlinkCache
 	msgCallbacks *msgCallbacks
 	reloadCb     []func(*Format)
-	umounting    bool
-	sesMu        sync.Mutex
-	aclCache     aclAPI.Cache
-
+	// 指示文件系统是否正在卸载中
+	umounting bool
+	sesMu     sync.Mutex
+	// 访问控制列表（ACL）的缓存。
+	aclCache aclAPI.Cache
+	// 控制会话周期的上下文和等待组，确保在退出时安全关闭所有后台协程。
 	sessCtx Context
 	sessWG  sync.WaitGroup
-
+	// 保护删除任务状态的锁和等待组。
 	dSliceMu sync.Mutex
 	dSliceWG sync.WaitGroup
-
+	// 目录级别的统计信息（如目录下文件总数、总大小）
 	dirStatsLock sync.Mutex
 	dirStats     map[Ino]dirStat
-
+	// 整个文件系统的全局统计信息。
 	fsStatsLock sync.Mutex
 	*fsStat
-
-	parentMu    sync.Mutex        // protect dirParents
-	quotaMu     sync.RWMutex      // protect dirQuotas
-	dirParents  map[Ino]Ino       // directory inode -> parent inode
+	// 保护配额数据和父节点映射关系的锁。
+	parentMu sync.Mutex   // protect dirParents
+	quotaMu  sync.RWMutex // protect dirQuotas
+	// 维护 Inode 到其父节点 Inode 的映射，主要用于配额计算时的递归路径查找。
+	dirParents map[Ino]Ino // directory inode -> parent inode
+	// 分别存储目录、用户和组的配额设定值。
 	dirQuotas   map[uint64]*Quota // directory inode -> quota
 	userQuotas  map[uint64]*Quota // uid -> quota
 	groupQuotas map[uint64]*Quota // gid -> quota
@@ -308,26 +372,31 @@ type baseMeta struct {
 	userQuotaMetricKeys  map[uint64]bool
 	groupQuotaMetricKeys map[uint64]bool
 
-	freeMu           sync.Mutex
-	freeInodes       freeID
-	freeSlices       freeID
-	prefetchMu       sync.Mutex
+	freeMu sync.Mutex
+	// 预申请的可用 Inode 和 Slice ID 池，减少频繁请求数据库带来的开销。
+	freeInodes freeID
+	freeSlices freeID
+	prefetchMu sync.Mutex
+	// 预取的 Inode ID
 	prefetchedInodes freeID
-
+	// 已用空间和 Inode 总数
 	usedSpaceG   prometheus.Gauge
 	usedInodesG  prometheus.Gauge
 	totalSpaceG  prometheus.Gauge
 	totalInodesG prometheus.Gauge
-	txDist       prometheus.Histogram
-	txRestart    *prometheus.CounterVec
-	opDist       prometheus.Histogram
-	opCount      *prometheus.CounterVec
-	opDuration   *prometheus.CounterVec
+	// 事务执行时间的分布和重试次数。
+	txDist    prometheus.Histogram
+	txRestart *prometheus.CounterVec
+	// 文件系统操作（如 read, write, lookup）的延迟分布和调用次数。
+	opDist     prometheus.Histogram
+	opCount    *prometheus.CounterVec
+	opDuration *prometheus.CounterVec
 
 	// Subdir info metric
 	subdirInfoG *prometheus.GaugeVec
 
 	// Quota metrics
+	// 专门用于监控配额使用情况的向量指标。
 	dirQuotaMaxSpaceG   *prometheus.GaugeVec
 	dirQuotaMaxInodesG  *prometheus.GaugeVec
 	dirQuotaUsedSpaceG  *prometheus.GaugeVec
@@ -345,7 +414,7 @@ type baseMeta struct {
 
 	bgjobDels     *prometheus.CounterVec
 	bgjobDuration *prometheus.HistogramVec
-
+	// 底层真实的元数据存储引擎接口。所有的 baseMeta 操作最终会转化为对 en 的调用。
 	en engine
 }
 
@@ -676,14 +745,19 @@ func (r *baseMeta) newMsg(mid uint32, args ...interface{}) error {
 	return fmt.Errorf("message %d is not supported", mid)
 }
 
+// 主要职责是从底层元数据引擎中读取并解析文件系统的配置信息（Format）。
 func (m *baseMeta) Load(checkVersion bool) (*Format, error) {
+	// 调用底层引擎（m.en，例如我们在前面讨论过的 dbMeta 实例）的 doLoad 方法。
 	body, err := m.en.doLoad()
+	// 判断是否读取到了内容。
 	if err == nil && len(body) == 0 {
 		err = fmt.Errorf("database is not formatted, please run `juicefs format ...` first")
 	}
 	if err != nil {
 		return nil, err
 	}
+
+	// 创建一个新的 Format 结构体实例，并将从数据库读到的 JSON 数据解析（Unmarshal）到该实例中。
 	var format = new(Format)
 	if err = json.Unmarshal(body, format); err != nil {
 		return nil, fmt.Errorf("json: %s", err)

@@ -35,25 +35,50 @@ import (
 )
 
 // Config for clients.
+// Config 类的主要作用是定义客户端与元数据服务交互时的运行时行为。
+// 与之前提到的 Format（定义文件系统静态存储结构）不同，Config 侧重于动态性能调节和功能控制。它决定了客户端挂载后如何缓存元数据、如何处理后台任务、如何维护连接心跳以及如何处理特定的文件系统语义
 type Config struct {
-	Retries            int
-	MaxDeletes         int
-	SkipDirNlink       int
-	CaseInsensi        bool
-	ReadOnly           bool
-	NoBGJob            bool // disable background jobs like clean-up, backup, etc.
-	OpenCache          time.Duration
-	OpenCacheLimit     uint64 // max number of files to cache (soft limit)
-	Heartbeat          time.Duration
-	MountPoint         string
-	Subdir             string
-	AtimeMode          string
+	// 元数据操作失败后的重试次数。
+	Retries int
+	// 后台任务清理数据块的最大并发数。
+	MaxDeletes int
+	// 决定是否跳过对目录 nlink（硬链接计数）的准确计算。
+	SkipDirNlink int
+	// 是否开启文件名大小写不敏感模式。
+	// 模拟 Windows/macOS 的行为，例如 File.txt 和 file.txt 会被视为同一个文件。
+	CaseInsensi bool
+	// 只读挂载开关。
+	// 开启后，客户端禁止所有写操作。
+	ReadOnly bool
+	// 是否禁用后台任务。
+	NoBGJob bool // disable background jobs like clean-up, backup, etc.
+	// 已打开文件的元数据缓存过期时间
+	// 当文件被多次打开时，JuiceFS 会在本地缓存其属性（Attr），避免频繁请求元数据服务器，提升性能。
+	OpenCache time.Duration
+	// 元数据缓存的最大文件数量（软限制）。
+	// 控制内存中缓存多少个文件的元数据，防止在超大规模文件场景下导致客户端 OOM（内存溢出）。
+	OpenCacheLimit uint64 // max number of files to cache (soft limit)
+	// 客户端与元数据服务心跳同步的间隔，用于检测客户端是否掉线。
+	Heartbeat time.Duration
+	// 本地挂载点的路径（例如 /jfs）
+	MountPoint string
+	// 挂载文件系统的某个子目录作为根目录。
+	Subdir string
+	// 访问时间（atime）的更新策略。
+	AtimeMode string
+	// 目录统计信息刷入元数据引擎的周期。
+	// 如果开启了目录统计，客户端会先在内存中累加，到达此时间间隔后才批量写入数据库，以减轻数据库压力。
 	DirStatFlushPeriod time.Duration
-	SkipDirMtime       time.Duration
-	Sid                uint64
-	SortDir            bool
-	FastStatfs         bool
-	NetworkInterfaces  []string // list of network interfaces to use for IP discovery (empty means all)
+	// 在更新文件 mtime 时，跳过更新父目录 mtime 的窗口期。
+	SkipDirMtime time.Duration
+	// 当前挂载实例的会话 ID。
+	Sid uint64
+	// 读取目录（readdir）时是否强制进行文件名排序。
+	SortDir bool
+	// 如果为 true，获取文件系统整体统计信息（如总容量）时将使用估算值或缓存值，而不进行实时精确统计。
+	FastStatfs bool
+	// 指定用于 IP 发现的网卡列表，在复杂的网络环境下（如多网卡）用于标识客户端来源。
+	NetworkInterfaces []string // list of network interfaces to use for IP discovery (empty means all)
 }
 
 func DefaultConf() *Config {
@@ -74,37 +99,65 @@ func (c *Config) SelfCheck() {
 	}
 }
 
+// Format 结构体存储了文件系统被格式化（juicefs format）时的核心配置。
+// 配置持久化：它被序列化为 JSON 格式并存储在元数据引擎（如 Redis 或 MySQL）的 setting 表中。
+// 一致性校验：每当客户端挂载（mount）文件系统时，会读取此配置，确保客户端的参数与当初格式化时的设定一致（例如，如果格式化时设定了数据加密，客户端就必须具备解密能力）。
+// 核心行为定义：它定义了数据如何存储到对象存储中（如 BlockSize）、是否启用高级特性（如 ACL、配额）以及如何回收数据（TrashDays）。
 type Format struct {
-	Name             string
-	UUID             string
-	Storage          string
-	StorageClass     string `json:",omitempty"`
-	Bucket           string
-	AccessKey        string `json:",omitempty"`
-	SecretKey        string `json:",omitempty"`
-	SessionToken     string `json:",omitempty"`
-	BlockSize        int
-	Compression      string `json:",omitempty"`
-	Shards           int    `json:",omitempty"`
-	HashPrefix       bool   `json:",omitempty"`
-	Capacity         uint64 `json:",omitempty"`
-	Inodes           uint64 `json:",omitempty"`
-	EncryptKey       string `json:",omitempty"`
-	EncryptAlgo      string `json:",omitempty"`
-	KeyEncrypted     bool   `json:",omitempty"`
-	UploadLimit      int64  `json:",omitempty"` // Mbps
-	DownloadLimit    int64  `json:",omitempty"` // Mbps
-	TrashDays        int
-	MetaVersion      int    `json:",omitempty"`
+	// 文件系统的名称。
+	Name string
+	// 文件系统的唯一标识符，用于区分不同的文件系统实例。
+	UUID string
+	// 存储类型（例如 s3, oss, gcs, file 等）。
+	Storage string
+	// 存储类别（例如 AWS S3 的 STANDARD_IA 低频访问）。
+	StorageClass string `json:",omitempty"`
+	// 对象存储的存储桶地址或名称。
+	Bucket string
+	// 访问对象存储所需的身份凭证。
+	AccessKey    string `json:",omitempty"`
+	SecretKey    string `json:",omitempty"`
+	SessionToken string `json:",omitempty"`
+	// 数据块的大小（默认为 4096 KB，即 4MB）。这是 JuiceFS 切分文件的基本单位，一旦格式化通常不可修改。
+	BlockSize int
+	// 压缩算法（如 lz4, zstd）。数据存入对象存储前会按此算法压缩。
+	Compression string `json:",omitempty"`
+	// 数据分片存储的数量，用于在大型存储中分散压力
+	Shards int `json:",omitempty"`
+	// 是否在对象键（Object Key）前添加哈希前缀，以避免在某些对象存储中出现热点问题。
+	HashPrefix bool `json:",omitempty"`
+	// 文件系统的硬性总容量限制。
+	Capacity uint64 `json:",omitempty"`
+	// 文件系统的总 Inode 数量限制。
+	Inodes uint64 `json:",omitempty"`
+	// 用于加密数据的公钥或对称密钥。
+	EncryptKey string `json:",omitempty"`
+	// 加密算法名称（如 aes256gcm-rsa）。
+	EncryptAlgo string `json:",omitempty"`
+	// 标记密钥本身是否被主密码加密。
+	KeyEncrypted bool `json:",omitempty"`
+	// 限制整个文件系统级别的上传/下载带宽（单位：Mbps）。
+	UploadLimit   int64 `json:",omitempty"` // Mbps
+	DownloadLimit int64 `json:",omitempty"` // Mbps
+	// 回收站保留天数。设置为 0 则彻底禁用回收站，文件删除后立即物理清理。
+	TrashDays int
+	// 元数据结构的格式版本，用于处理不同版本 JuiceFS 之间的元数据兼容性。
+	MetaVersion int `json:",omitempty"`
+	// 允许挂载此文件系统的客户端最低和最高版本号。用于强制升级，避免旧版客户端损坏新特性的元数据。
 	MinClientVersion string `json:",omitempty"`
 	MaxClientVersion string `json:",omitempty"`
-	DirStats         bool   `json:",omitempty"`
-	UserGroupQuota   bool   `json:",omitempty"`
-	EnableACL        bool
-	RangerRestUrl    string `json:",omitempty"`
-	RangerService    string `json:",omitempty"`
+	// 是否开启目录统计功能（例如递归统计目录大小）。
+	DirStats bool `json:",omitempty"`
+	// 是否开启用户和组级别的配额管理。
+	UserGroupQuota bool `json:",omitempty"`
+	// 是否启用 POSIX ACL（细粒度访问控制列表）。
+	EnableACL bool
+	// 集成 Apache Ranger 进行统一权限管理所需的 API 地址和服务名。
+	RangerRestUrl string `json:",omitempty"`
+	RangerService string `json:",omitempty"`
 
 	//kerberos
+	// Kerberos 认证的配置文件内容，主要用于 HDFS 等环境。
 	KerbConf string `json:",omitempty"`
 }
 

@@ -121,35 +121,62 @@ type SecurityConfig struct {
 	EnableSELinux bool
 }
 
+// JuiceFS 将系统分为元数据（Meta）、数据块（Chunk）和存储（Object）等多个层级。
+// vfs.Config 的职责是将这些底层模块的配置信息整合在一起，并补充 VFS 特有的参数（如内核缓存超时、用户映射、安全策略等）。
+// 它是 JuiceFS 客户端启动挂载流程时，传递给 VFS 核心逻辑的最终配置参数。
 type Config struct {
-	Meta                 *meta.Config
-	Format               meta.Format
-	Chunk                *chunk.Config
-	Security             *SecurityConfig
-	Port                 *Port
-	Version              string
-	AttrTimeout          time.Duration
-	DirEntryTimeout      time.Duration
-	NegEntryTimeout      time.Duration
-	EntryTimeout         time.Duration
-	ReaddirCache         bool
-	BackupMeta           time.Duration
-	BackupSkipTrash      bool
-	FastResolve          bool   `json:",omitempty"`
-	AccessLog            string `json:",omitempty"`
-	Subdir               string `json:",omitempty"`
-	PrefixInternal       bool
-	HideInternal         bool
-	RootSquash           *AnonymousAccount `json:",omitempty"`
-	AllSquash            *AnonymousAccount `json:",omitempty"`
-	NonDefaultPermission bool              `json:",omitempty"`
-	UMask                uint16
-
-	Pid       int
-	PPid      int
-	CommPath  string       `json:",omitempty"`
-	StatePath string       `json:",omitempty"`
-	FuseOpts  *FuseOptions `json:",omitempty"`
+	// 链接到元数据引擎的配置（如重试次数、心跳等）
+	Meta *meta.Config
+	// 文件系统的静态格式化信息（如 UUID、块大小、压缩算法）。
+	Format meta.Format
+	// 数据块读写和本地缓存的配置。
+	Chunk *chunk.Config
+	// 安全相关配置（如加密证书、传输层安全 TLS 等）
+	Security *SecurityConfig
+	// 涉及网络服务端口的配置（若客户端开启了某些管理监控接口）
+	Port *Port
+	// 客户端程序的版本号，用于日志和兼容性识别。
+	Version string
+	// 文件属性（Attribute）在内核中的缓存超时时间。
+	AttrTimeout time.Duration
+	// 目录项（Dentry）在内核中的缓存超时时间。
+	DirEntryTimeout time.Duration
+	// 负向缓存超时。即“文件不存在”这一状态在内核中缓存多久，可减少对不存在文件的重复查询压力。
+	NegEntryTimeout time.Duration
+	// 通用条目超时，影响内核查找文件的频率。
+	EntryTimeout time.Duration
+	// 是否开启目录读取（Readdir）缓存，开启后可加速 ls 命令。
+	ReaddirCache bool
+	// 元数据自动备份的周期。
+	BackupMeta time.Duration
+	// 备份元数据时是否跳过回收站（Trash）中的项，以减小备份体积。
+	BackupSkipTrash bool
+	// 是否启用快速解析逻辑，通过优化路径查找来降低延迟。
+	FastResolve bool `json:",omitempty"`
+	// 访问日志的保存路径，记录所有文件系统操作（如 open, read, write）。
+	AccessLog string `json:",omitempty"`
+	// 指定挂载 JuiceFS 中的某个子目录作为虚拟根目录。
+	Subdir string `json:",omitempty"`
+	// 处理 JuiceFS 内部特殊目录（如 .stats, .control）的显示和前缀逻辑。
+	PrefixInternal bool
+	HideInternal   bool
+	// 将远程 root 用户映射为匿名用户（安全性考虑）。
+	RootSquash *AnonymousAccount `json:",omitempty"`
+	// 将所有远程用户映射为匿名用户。
+	AllSquash *AnonymousAccount `json:",omitempty"`
+	// 是否使用非默认的权限检查逻辑。
+	NonDefaultPermission bool `json:",omitempty"`
+	// 挂载点默认的文件掩码，决定新创建文件/目录的默认权限。
+	UMask uint16
+	// 当前挂载进程及其父进程的进程 ID，用于监控和进程管理。
+	Pid  int
+	PPid int
+	// 内部通信用的 Socket 路径。
+	CommPath string `json:",omitempty"`
+	// 存储客户端运行状态信息（State）的路径。
+	StatePath string `json:",omitempty"`
+	// 传递给 FUSE 驱动的具体参数（如 allow_other, direct_io 等）。
+	FuseOpts *FuseOptions `json:",omitempty"`
 
 	// the mount point for current volume (to follow symlink)
 	Mountpoint string
@@ -1242,7 +1269,9 @@ type VFS struct {
 	registry *prometheus.Registry
 }
 
+// NewVFS 函数是 虚拟文件系统（VFS）层的构造函数。它的核心任务是将元数据（Meta）、数据存储（Store）、读写控制器以及内核状态整合在一起，创建一个能够处理文件操作请求的核心对象。
 func NewVFS(conf *Config, m meta.Meta, store chunk.ChunkStore, registerer prometheus.Registerer, registry *prometheus.Registry) *VFS {
+	// 创建数据读取器（DataReader）和数据写入器（DataWriter）
 	reader := NewDataReader(conf, m, store)
 	writer := NewDataWriter(conf, m, store, reader)
 
@@ -1252,28 +1281,30 @@ func NewVFS(conf *Config, m meta.Meta, store chunk.ChunkStore, registerer promet
 		Store:       store,
 		reader:      reader,
 		writer:      writer,
-		cacheFiller: NewCacheFiller(conf, m, store),
-		handles:     make(map[Ino][]*handle),
-		handleIno:   make(map[uint64]Ino),
-		modifiedAt:  make(map[meta.Ino]time.Time),
-		nextfh:      1,
-		registry:    registry,
+		cacheFiller: NewCacheFiller(conf, m, store), // 异步填充缓存的组件
+		handles:     make(map[Ino][]*handle),        // 记录 Inode 到打开的文件句柄列表的映射
+		handleIno:   make(map[uint64]Ino),           // 记录文件句柄 ID 到 Inode 的反向映射
+		modifiedAt:  make(map[meta.Ino]time.Time),   // 记录文件最近被修改的时间戳，用于一致性校验
+		nextfh:      1,                              // 下一个可分配的文件句柄 ID
+		registry:    registry,                       // Prometheus 监控指标注册表
 	}
-
+	// 这里获取配置文件的虚拟节点，将当前配置（脱敏后）序列化为 JSON。这样用户通过 cat .jfs/config 就能看到当前文件系统的配置状态。
 	n := getInternalNode(ConfigInode)
 	v.Conf.Format.RemoveSecret()
 	data, _ := json.MarshalIndent(v.Conf, "", " ")
 	n.attr.Length = uint64(len(data))
+	// 挂载的是子目录，不显示回收站
 	if conf.Meta.Subdir != "" { // don't show trash directory
 		internalNodes = internalNodes[:len(internalNodes)-1]
 	}
+	// 如果配置了 PrefixInternal，为内部目录增加 .jfs 前缀
 	if conf.PrefixInternal {
 		for _, n := range internalNodes {
 			n.name = ".jfs" + n.name
 		}
 		meta.TrashName = ".jfs" + meta.TrashName
 	}
-
+	// 当旧进程升级到新进程时，会将所有打开的文件句柄（Handles）保存到磁盘。新进程启动时通过 loadAllHandles 从 statePath 加载这些句柄。
 	statePath := os.Getenv("_FUSE_STATE_PATH")
 	if statePath == "" {
 		statePath = fmt.Sprintf("/tmp/state%d.json", os.Getppid())
@@ -1282,7 +1313,7 @@ func NewVFS(conf *Config, m meta.Meta, store chunk.ChunkStore, registerer promet
 		logger.Errorf("load state from %s: %s", statePath, err)
 	}
 	_ = os.Rename(statePath, statePath+".bak")
-
+	// 启动一个协程，定期清理 modifiedAt Map 中过期的记录，释放内存。
 	go v.cleanupModified()
 	initVFSMetrics(v, writer, reader, registerer)
 	return v

@@ -229,15 +229,19 @@ func fixObjectSize(s uint64) uint64 {
 	return s
 }
 
+// createStorage 函数是一个工厂方法，其核心职责是根据文件系统的配置信息，实例化并装饰出一个功能完整的对象存储客户端。
+// 它不仅负责建立连接，还处理了 TLS 安全校验、数据分片、存储类型设置以及客户端数据加密等复杂逻辑。
 func createStorage(format meta.Format) (object.ObjectStorage, error) {
-
+	// 如果配置文件中的 AccessKey 或 SecretKey 是加密存储的，此处调用解密逻辑将其还原为明文，以便后续建立连接。
 	if err := format.Decrypt(); err != nil {
 		return nil, fmt.Errorf("format decrypt: %s", err)
 	}
+	// 设置 HTTP 请求头中的 User-Agent。这有助于在对象存储的访问日志中识别请求来自哪个版本的 JuiceFS。
 	object.UserAgent = "JuiceFS-" + version.Version()
 	var blob object.ObjectStorage
 	var err error
 	if u, err := url.Parse(format.Bucket); err == nil {
+		// 解析 Bucket 字段（如果是 URL 格式）。如果参数中包含 tls-insecure-skip-verify=true，则配置全局 HTTP 客户端忽略证书错误。
 		values := u.Query()
 		if values.Get("tls-insecure-skip-verify") != "" {
 			var tlsSkipVerify bool
@@ -251,6 +255,7 @@ func createStorage(format meta.Format) (object.ObjectStorage, error) {
 		}
 
 		// Configure client TLS when params are provided
+		// 如果 URL 中提供了 CA 证书、客户端证书和私钥路径，则配置 HTTP 客户端进行加密的双向认证通信。
 		if values.Get("ca-certs") != "" && values.Get("ssl-cert") != "" && values.Get("ssl-key") != "" {
 
 			clientTLSCert, err := tls.LoadX509KeyPair(values.Get("ssl-cert"), values.Get("ssl-key"))
@@ -274,14 +279,19 @@ func createStorage(format meta.Format) (object.ObjectStorage, error) {
 	}
 
 	if format.Shards > 1 {
+		// 逻辑：如果分片数大于 1，创建分片存储 (Sharded Storage)
+		// 如果启用了 Shards，数据会被分散存储到多个前缀或桶中以提升并发吞吐。
 		blob, err = object.NewSharded(strings.ToLower(format.Storage), format.Bucket, format.AccessKey, format.SecretKey, format.SessionToken, format.Shards)
 	} else {
+		// 逻辑：创建标准的单存储实例
 		blob, err = object.CreateStorage(strings.ToLower(format.Storage), format.Bucket, format.AccessKey, format.SecretKey, format.SessionToken)
 	}
 	if err != nil {
 		return nil, err
 	}
+	// 使用装饰器模式给存储客户端包装一层前缀。所有通过该客户端写入的对象都会自动存放在以 文件系统名/ 为前缀的目录下，实现存储桶内的逻辑隔离。
 	blob = object.WithPrefix(blob, format.Name+"/")
+	// 如果指定了存储级别（如 S3 的 STANDARD_IA），且底层驱动支持，则设置上传时的默认存储级别，以优化存储成本。
 	if format.StorageClass != "" {
 		if os, ok := blob.(object.SupportStorageClass); ok {
 			err := os.SetStorageClass(format.StorageClass)
@@ -292,6 +302,7 @@ func createStorage(format meta.Format) (object.ObjectStorage, error) {
 			logger.Warnf("Storage class is not supported by %q, will ignore", format.Storage)
 		}
 	}
+	// 如果开启了客户端加密，系统会包装一层加密滤镜。数据在离开客户端进入网络之前会被加密，确保对象存储侧看到的是完全的密文。
 	if format.EncryptKey != "" {
 		privKey, err := object.ParsePrivateKeyFromPem([]byte(format.EncryptKey), []byte(os.Getenv("JFS_RSA_PASSPHRASE")))
 		if err != nil {
@@ -320,12 +331,18 @@ func randSeq(n int) string {
 	return string(b)
 }
 
+// doTesting 函数是存储连通性测试的核心实现。
+// 它通过一套“写入-报错处理-读取校验-删除”的逻辑，深度检测当前配置的对象存储是否具备文件系统运行所需的读写权限和数据准确性。
+
 func doTesting(store object.ObjectStorage, key string, data []byte) error {
 	ctx := context.Background()
+	// 尝试将生成的随机数据写入对象存储。
 	if err := store.Put(ctx, key, bytes.NewReader(data)); err != nil {
+		// 检测是否是因为“权限不足”（Access Denied）导致的失败。如果是权限问题，通常无法通过代码自动修复，因此直接返回错误。
 		if strings.Contains(strings.ToLower(err.Error()), "denied") {
 			return fmt.Errorf("Failed to put: %s", err)
 		}
+		// 如果前面的 Put 失败，很可能是因为 Bucket 还没创建。JuiceFS 会尝试调用 store.Create(ctx) 自动创建 Bucket。
 		if err2 := store.Create(ctx); err2 != nil {
 			if strings.Contains(err.Error(), "NoSuchBucket") {
 				return fmt.Errorf("Failed to create bucket %s: %s, previous error: %s\nPlease create bucket %s manually, then format again.",
@@ -335,10 +352,12 @@ func doTesting(store object.ObjectStorage, key string, data []byte) error {
 					store, err2, err)
 			}
 		}
+		// 在尝试创建 Bucket 后，进行第二次 Put 写入。如果这次还失败，说明存储确实不可用。
 		if err := store.Put(ctx, key, bytes.NewReader(data)); err != nil {
 			return fmt.Errorf("Failed to put: %s", err)
 		}
 	}
+	// 从对象存储拉取刚刚写入的对象。
 	p, err := store.Get(ctx, key, 0, -1)
 	if err != nil {
 		return fmt.Errorf("Failed to get: %s", err)
@@ -348,6 +367,8 @@ func doTesting(store object.ObjectStorage, key string, data []byte) error {
 	if err != nil {
 		return err
 	}
+	// 极其关键的一步。
+	//通过比对写入的 data 和读取的 data2 是否完全一致，验证对象存储是否发生了数据损坏（Data Corruption）或传输错误。
 	if !bytes.Equal(data, data2) {
 		return fmt.Errorf("read wrong data: expected %x, got %x", data, data2)
 	}
@@ -359,8 +380,11 @@ func doTesting(store object.ObjectStorage, key string, data []byte) error {
 	return nil
 }
 
+// 主要作用是在正式完成文件系统格式化之前，确保配置的对象存储（Object Storage）是可用的、凭证是正确的，并且拥有读写和删除权限。
 func test(store object.ObjectStorage) error {
+	// 生成一个随机的对象路径。通过 testing/ 前缀加上 10 位随机字符串（如 testing/A1b2C3d4E5），确保测试操作不会覆盖用户已有的数据
 	key := "testing/" + randSeq(10)
+	// 初始化一个长度为 100 字节的切片
 	data := make([]byte, 100)
 	utils.RandRead(data)
 	nRetry := 3

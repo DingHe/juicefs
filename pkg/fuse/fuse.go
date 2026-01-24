@@ -448,11 +448,14 @@ func (fs *fileSystem) Ioctl(cancel <-chan struct{}, in *fuse.IoctlIn, out *fuse.
 	return fuse.Status(err)
 }
 
+// Serve 函数是用户态程序与内核 FUSE 模块正式握手的地方。它的职责是配置 FUSE 挂载参数，处理不同操作系统的差异，并启动处理 IO 请求的事件循环。
 // Serve starts a server to serve requests from FUSE.
 func Serve(v *vfs.VFS, options string, xattrs, ioctl bool) error {
+	// 尝试将进程的 nice 值设为 -19（最高优先级级别之一）
 	if err := syscall.Setpriority(syscall.PRIO_PROCESS, os.Getpid(), -19); err != nil {
 		logger.Warnf("setpriority: %s", err)
 	}
+	// 确保当前用户有权限访问 /dev/fuse 设备
 	err := grantAccess()
 	if err != nil {
 		logger.Debugf("grant access to /dev/fuse: %s", err)
@@ -460,17 +463,24 @@ func Serve(v *vfs.VFS, options string, xattrs, ioctl bool) error {
 	ensureFuseDev()
 
 	conf := v.Conf
+	// newFileSystem 将之前创建的 VFS 对象包装成符合 FUSE 接口标准的 FileSystem 实例。
 	imp := newFileSystem(conf, v)
 
 	var opt fuse.MountOptions
+	// 在 mount 命令中显示的名称
 	opt.FsName = "JuiceFS:" + conf.Format.Name
 	opt.Name = "juicefs"
+	// 开启多线程处理请求，提升性能
 	opt.SingleThreaded = false
+	// 允许内核发送的最大后台请求数
 	opt.MaxBackground = 50
+	// 支持文件锁（POSIX locks）
 	opt.EnableLocks = true
 	opt.EnableSymlinkCaching = conf.FuseOpts.EnableSymlinkCaching
+	// 开启 ACL 控制
 	opt.EnableAcl = conf.Format.EnableACL
 	opt.DontUmask = conf.Format.EnableACL
+	// 是否禁用扩展属性
 	opt.DisableXAttrs = !xattrs
 	opt.EnableIoctl = ioctl
 	opt.MaxWrite = conf.FuseOpts.MaxWrite
@@ -483,7 +493,7 @@ func Serve(v *vfs.VFS, options string, xattrs, ioctl bool) error {
 	if opt.EnableAcl && conf.NonDefaultPermission {
 		logger.Warnf("it is recommended to turn on 'default-permissions' when enable acl")
 	}
-
+	// 如果启用了 ACL，则必须强制开启扩展属性（xattrs），因为 ACL 存储在 xattrs 中
 	if opt.EnableAcl && opt.DisableXAttrs {
 		logger.Infof("The format \"enable-acl\" flag will enable the xattrs feature.")
 		opt.DisableXAttrs = false
@@ -512,6 +522,7 @@ func Serve(v *vfs.VFS, options string, xattrs, ioctl bool) error {
 		opt.Options = append(opt.Options, "volname="+conf.Format.Name)
 		opt.Options = append(opt.Options, "daemon_timeout=60", "iosize=65536", "novncache")
 	}
+	// fuse.NewServer 是核心，它会调用系统的 mount 系统调用，将 MountPoint 挂载到 FUSE 上。
 	fssrv, err := fuse.NewServer(imp, conf.Meta.MountPoint, &opt)
 	if err != nil {
 		if execErr, ok := err.(*exec.Error); ok {

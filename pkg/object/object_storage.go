@@ -164,7 +164,10 @@ func Register(name string, register Creator) {
 	storages[name] = register
 }
 
+// 作用是根据驱动名称动态创建具体的存储客户端实例。
 func CreateStorage(name, endpoint, accessKey, secretKey, token string) (ObjectStorage, error) {
+	// 从一个名为 storages 的全局 map 中查找键名为 name 的驱动函数。
+	// JuiceFS 采用了“插件式”注册机制。每种存储介质（如 S3, OSS, GCS, Redis 等）都会在各自代码的 init() 函数中将自己的创建方法注册到这个 storages map 中。例如，name 可能为 "s3" 或 "oss"。
 	f, ok := storages[name]
 	if ok {
 		logger.Debugf("Creating %s storage at endpoint %s", name, endpoint)

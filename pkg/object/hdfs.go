@@ -42,15 +42,27 @@ import (
 var superuser = "hdfs"
 var supergroup = "supergroup"
 
+// pkg/object/hdfs.go 实现了 HDFS（Hadoop Distributed File System）作为后端对象存储的适配器。
+// 虽然 JuiceFS 通常使用对象存储（如 S3、OSS），但它也支持将 HDFS 作为底层的“数据桶”。这个类将 HDFS 的文件系统接口封装成了 JuiceFS 通用的 ObjectStorage 接口。
+// 该类的主要作用是对接 HDFS 集群。它通过调用 Hadoop 的 RPC 协议，允许 JuiceFS 将数据块（Chunks）存储在 HDFS 上。它处理了 HDFS 特有的逻辑，包括：
+// 路径映射：将 JuiceFS 的 Key 映射为 HDFS 的绝对路径。
 type hdfsclient struct {
+	// 继承通用的对象存储基础方法，减少重复代码。
 	DefaultObjectStorage
-	addr           string
-	basePath       string
-	c              *hdfs.Client
+	// HDFS NameNode 的地址，支持多个（HA 模式下以逗号分隔）。
+	addr string
+	// 在 HDFS 上的根目录路径（例如 /juicefs/data/）。
+	basePath string
+	// 底层持有的 HDFS 客户端连接对象，执行具体的 RPC 请求。
+	c *hdfs.Client
+	// HDFS 文件的副本数，默认通常为 3。
 	dfsReplication int
-	umask          os.FileMode
-	closeTimeout   time.Duration
-	closeMaxDelay  time.Duration
+	// 创建文件时的掩码，控制 HDFS 上的权限。
+	umask os.FileMode
+	// 关闭文件时的超时时间。
+	closeTimeout time.Duration
+	// 关闭文件遇到“副本同步中”错误时的最大重试等待间隔。
+	closeMaxDelay time.Duration
 }
 
 func (h *hdfsclient) String() string {
@@ -105,19 +117,27 @@ func (h *hdfsclient) toFile(key string, info os.FileInfo) *file {
 	return f
 }
 
+// Get 方法负责从后端存储（此处为 HDFS）读取数据内容。
+// 它不仅支持完整读取，还支持高性能的范围读取（Range Read），这是由于 JuiceFS 会将大文件拆分成多个 Chunk 分片存储，读取时经常需要请求某个分片的特定区间。
 func (h *hdfsclient) Get(ctx context.Context, key string, off, limit int64, getters ...AttrGetter) (io.ReadCloser, error) {
+	// 调用底层 HDFS 客户端的 Open 方法
+	// h.path(key) 会将 JuiceFS 的逻辑键（Key）转换为 HDFS 上的绝对路径。如果文件不存在或权限不足，直接返回错误。
 	f, err := h.c.Open(h.path(key))
 	if err != nil {
 		return nil, err
 	}
 
 	finfo := f.Stat()
+	// 目录过滤：如果请求的对象在 HDFS 上是一个目录，则不返回任何数据。
+	// 越界检查：如果偏移量 off 已经超过了文件本身的大小 Size()，说明没有数据可读。
 	if finfo.IsDir() || off >= finfo.Size() {
 		_ = f.Close()
 		return io.NopCloser(bytes.NewBuffer([]byte{})), nil
 	}
 
 	if limit > 0 {
+		// io.NewSectionReader：这是 Go 标准库提供的工具，
+		//它能在不加载整个文件的情况下，从 f 的 off 位置开始，只允许读取 limit 长度的数据。这在处理几百兆的 Chunk 但只需其中几 KB 数据时非常高效。
 		return &SectionReaderCloser{
 			SectionReader: io.NewSectionReader(f, off, limit),
 			Closer:        f,
@@ -126,32 +146,41 @@ func (h *hdfsclient) Get(ctx context.Context, key string, off, limit int64, gett
 	return f, nil
 }
 
+// Put 方法负责将数据上传到后端存储。对于 HDFS 驱动来说，这个方法不仅要处理数据的传输，还要处理 HDFS 特有的原子性写入、目录自动创建以及副本同步等待等复杂逻辑。
 func (h *hdfsclient) Put(ctx context.Context, key string, in io.Reader, getters ...AttrGetter) (err error) {
+	// 获取 HDFS 上的绝对路径。
+	//如果 key 以目录分隔符（通常是 /）结尾，说明这是一个创建目录的请求，直接调用 HDFS 的 MkdirAll 并根据 umask 设置权限，然后返回。
 	p := h.path(key)
 	if strings.HasSuffix(p, dirSuffix) {
 		return h.c.MkdirAll(p, 0777&^h.umask)
 	}
 	var tmp string
 	if PutInplace {
-		tmp = p
+		tmp = p // 原地写入，直接操作目标文件
 	} else {
+		// 构造临时文件名，格式如：.文件名.tmp.随机数
+		// 为了保证写入的原子性（防止读取到写了一半的文件），默认会先写到一个 .tmp 结尾的临时文件。只有全部写完且成功后，才会通过 Rename 覆盖目标文件。
 		name := path.Base(p)
 		if len(name) > 200 {
 			name = name[:200]
 		}
 		tmp = path.Join(path.Dir(p), fmt.Sprintf(".%s.tmp.%d", name, rand.Int()))
+		// 异常清理：如果写入过程中出错，通过 defer 删除这个临时文件
 		defer func() {
 			if err != nil {
 				_ = h.c.Remove(tmp)
 			}
 		}()
 	}
+	// 在 HDFS 上开辟空间。参数指定了副本数（dfsReplication）和 Block 大小（固定 128MB）
 	f, err := h.c.CreateFile(tmp, h.dfsReplication, 128<<20, 0666&^h.umask)
 	if err != nil {
+		// 情况 A：父目录不存在。尝试创建父目录后再重试创建文件
 		if pe, ok := err.(*os.PathError); ok && pe.Err == os.ErrNotExist {
 			_ = h.c.MkdirAll(path.Dir(p), 0777&^h.umask)
 			f, err = h.c.CreateFile(tmp, h.dfsReplication, 128<<20, 0666&^h.umask)
 		}
+		// 情况 B：临时文件已存在。先删除旧的临时文件再重试
 		if pe, ok := err.(*os.PathError); ok && errors.Is(pe.Err, os.ErrExist) {
 			_ = h.c.Remove(tmp)
 			f, err = h.c.CreateFile(tmp, h.dfsReplication, 128<<20, 0666&^h.umask)
@@ -160,8 +189,11 @@ func (h *hdfsclient) Put(ctx context.Context, key string, in io.Reader, getters 
 			return err
 		}
 	}
+	// 从全局对象池获取一个缓冲区，减少 GC 压力
 	buf := bufPool.Get().(*[]byte)
 	defer bufPool.Put(buf)
+	// 执行实际的数据流拷贝
+	// 将输入流 in 中的数据写入到 HDFS 文件句柄 f 中。使用 CopyBuffer 而不是 Copy 是为了复用内存块，提高高并发下的性能。
 	_, err = io.CopyBuffer(f, in, *buf)
 	if err != nil {
 		_ = f.Close()
@@ -171,6 +203,7 @@ func (h *hdfsclient) Put(ctx context.Context, key string, in io.Reader, getters 
 	sleeptime := 400 * time.Millisecond
 	for {
 		err = f.Close()
+		// 如果返回 ErrReplicating，说明 HDFS 还在同步副本，且未达到超时时间
 		if IsErrReplicating(err) && start.Add(h.closeTimeout).After(time.Now()) {
 			time.Sleep(sleeptime)
 			sleeptime = min(2*sleeptime, h.closeMaxDelay)
@@ -183,6 +216,7 @@ func (h *hdfsclient) Put(ctx context.Context, key string, in io.Reader, getters 
 		return err
 	}
 	if !PutInplace {
+		// 将临时文件重命名为正式文件名（原子操作）
 		err = h.c.Rename(tmp, p)
 	}
 	return err
@@ -208,18 +242,26 @@ func (h *hdfsclient) Delete(ctx context.Context, key string, getters ...AttrGett
 	return err
 }
 
+// List 方法的作用是模拟对象存储的列表接口。
+// 由于 HDFS 是传统的层次化文件系统，而 JuiceFS 的对象接口（ObjectStorage）期望一种类似 S3 的扁平化或带分隔符的列表行为，
+// 因此这个方法的核心逻辑是在 HDFS 的目录结构上通过“读目录 + 排序 + 过滤”来模拟这种行为。
+
 func (h *hdfsclient) List(ctx context.Context, prefix, marker, token, delimiter string, limit int64, followLink bool) ([]Object, bool, string, error) {
+	// JuiceFS 的 HDFS 驱动目前仅支持 / 作为目录分隔符。如果传入其他分隔符，直接返回“不支持”错误。
 	if delimiter != "/" {
 		return nil, false, "", notSupported
 	}
 	dir := h.path(prefix)
 	var objs []Object
+	// 根据 prefix 定位到 HDFS 上的物理目录。如果 prefix 是 dir/file，它会去 dir/ 下查找。
 	if !strings.HasSuffix(dir, dirSuffix) {
+		// 如果 prefix 不是以 / 结尾，则取其父目录
 		dir = path.Dir(dir)
 		if !strings.HasSuffix(dir, dirSuffix) {
 			dir += dirSuffix
 		}
 	} else if marker == "" {
+		// 如果 prefix 本身就是目录且没有分页标记（marker），先获取该目录自身的元数据
 		obj, err := h.Head(ctx, prefix)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -233,10 +275,11 @@ func (h *hdfsclient) List(ctx context.Context, prefix, marker, token, delimiter 
 	file, err := h.c.Open(dir)
 	var entries []os.FileInfo
 	if file != nil {
+		// 读取目录下所有文件和子目录
 		entries, err = file.Readdir(0)
 	}
 	if err != nil {
-		if os.IsPermission(err) {
+		if os.IsPermission(err) { // 权限不足时跳过并记日志
 			logger.Warnf("skip %s: %s", dir, err)
 			return nil, false, "", nil
 		}
@@ -251,29 +294,33 @@ func (h *hdfsclient) List(ctx context.Context, prefix, marker, token, delimiter 
 	names := make([]string, len(entries))
 	for i, info := range entries {
 		if info.IsDir() {
-			names[i] = info.Name() + "/"
+			names[i] = info.Name() + "/" // 目录名加斜杠以符合对象存储惯例
 		} else {
 			names[i] = info.Name()
 		}
 		entryMap[names[i]] = info
 	}
-	sort.Strings(names)
+	// 对象存储的 List 接口要求结果必须按字典序排列。HDFS 的 Readdir 并不保证顺序，因此这里必须手动排序。
+	sort.Strings(names) // 按字母顺序排序
 
 	for _, name := range names {
 		p := dir + name
 		if !strings.HasPrefix(p, h.basePath) {
 			continue
 		}
-		key := p[len(h.basePath):]
+		key := p[len(h.basePath):] // 还原回 JuiceFS 的逻辑 key
+		// 过滤逻辑：必须匹配 prefix，且必须大于 marker（用于分页续接）
 		if !strings.HasPrefix(key, prefix) || (marker != "" && key <= marker) {
 			continue
 		}
+		// 转换为 JuiceFS 的 Object 格式
 		f := h.toFile(key, entryMap[name])
 		objs = append(objs, f)
 		if len(objs) >= int(limit) {
 			break
 		}
 	}
+	// 它会判断是否还有更多数据（truncated），并生成下一个 nextMarker 返回给调用者。
 	return generateListResult(objs, limit)
 }
 

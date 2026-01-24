@@ -317,10 +317,16 @@ func readConfig(mp string) ([]byte, error) {
 	return contents, err
 }
 
+// 扮演着“配置搬运工”的角色
+// 主要任务是从用户输入的命令行参数（cli.Context）中提取信息，并将其转化为元数据层（meta 包）能够理解的 meta.Config 结构体。
 func getMetaConf(c *cli.Context, mp string, readOnly bool) *meta.Config {
+	// 有默认值的配置对象
 	conf := meta.DefaultConf()
+	// 对应元数据操作重试次数。
 	conf.Retries = c.Int("io-retries")
+	// 后台异步删除数据块的最大并发数。
 	conf.MaxDeletes = c.Int("max-deletes")
+	// 在高并发创建目录时，用于平衡 nlink 准确性与性能的阈值。
 	conf.SkipDirNlink = c.Int("skip-dir-nlink")
 	conf.ReadOnly = readOnly
 	conf.NoBGJob = c.Bool("no-bgjob")
@@ -353,57 +359,62 @@ func getMetaConf(c *cli.Context, mp string, readOnly bool) *meta.Config {
 	return conf
 }
 
+// 根据用户命令行参数和文件系统格式化信息，构建数据块（Chunk）管理层的配置对象。
+// 如果说 getMetaConf 负责的是文件系统的“大脑”（元数据），那么 getChunkConf 负责的就是文件系统的“肌肉”（数据读写与缓存）
 func getChunkConf(c *cli.Context, format *meta.Format) *chunk.Config {
+	// 解析用户通过 --cache-mode 指定的本地缓存目录文件权限（八进制，如 0600）
 	cm, err := strconv.ParseUint(c.String("cache-mode"), 8, 32)
 	if err != nil {
 		logger.Warnf("Invalid cache-mode %s, using default value 0600", c.String("cache-mode"))
+		// 如果解析失败（输入非法），则回退到默认值 0600（仅当前用户可读写）
 		cm = 0600
 	}
 	chunkConf := &chunk.Config{
-		BlockSize:  format.BlockSize * 1024,
-		Compress:   format.Compression,
-		HashPrefix: format.HashPrefix,
+		BlockSize:  format.BlockSize * 1024, // 转换为字节 (Format 中单位是 KB)
+		Compress:   format.Compression,      // 继承格式化时的压缩算法
+		HashPrefix: format.HashPrefix,       // 是否在对象存储 key 前加哈希前缀
 
-		GetTimeout:             utils.Duration(c.String("get-timeout")),
-		PutTimeout:             utils.Duration(c.String("put-timeout")),
-		MaxUpload:              c.Int("max-uploads"),
-		MaxDownload:            c.Int("max-downloads"),
-		MaxStageWrite:          c.Int("max-stage-write"),
-		MaxRetries:             c.Int("io-retries"),
-		Writeback:              c.Bool("writeback"),
-		WritebackThresholdSize: int(utils.ParseBytes(c, "writeback-threshold-size", 'B')),
-		Prefetch:               c.Int("prefetch"),
-		BufferSize:             utils.ParseBytes(c, "buffer-size", 'M'),
-		UploadLimit:            utils.ParseMbps(c, "upload-limit") * 1e6 / 8,
-		DownloadLimit:          utils.ParseMbps(c, "download-limit") * 1e6 / 8,
-		UploadDelay:            utils.Duration(c.String("upload-delay")),
-		UploadHours:            c.String("upload-hours"),
+		GetTimeout:             utils.Duration(c.String("get-timeout")),                   // 从对象存储读取的超时时间
+		PutTimeout:             utils.Duration(c.String("put-timeout")),                   // 写入对象存储的超时时间
+		MaxUpload:              c.Int("max-uploads"),                                      // 最大上传并发数
+		MaxDownload:            c.Int("max-downloads"),                                    // 最大下载并发数
+		MaxStageWrite:          c.Int("max-stage-write"),                                  // 最大分段写入并发数
+		MaxRetries:             c.Int("io-retries"),                                       // IO 失败后的重试次数
+		Writeback:              c.Bool("writeback"),                                       // 是否开启异步写回模式
+		WritebackThresholdSize: int(utils.ParseBytes(c, "writeback-threshold-size", 'B')), // 触发写回的阈值大小
+		Prefetch:               c.Int("prefetch"),                                         // 预取并发数
+		BufferSize:             utils.ParseBytes(c, "buffer-size", 'M'),                   // 读写缓冲区总大小
+		UploadLimit:            utils.ParseMbps(c, "upload-limit") * 1e6 / 8,              // 上传限速 (Mbps 转为 Bytes/s)
+		DownloadLimit:          utils.ParseMbps(c, "download-limit") * 1e6 / 8,            // 下载限速
+		UploadDelay:            utils.Duration(c.String("upload-delay")),                  // 延迟上传时间
+		UploadHours:            c.String("upload-hours"),                                  // 允许上传的时间段
 
-		CacheDir:          c.String("cache-dir"),
-		CacheSize:         utils.ParseBytes(c, "cache-size", 'M'),
-		CacheItems:        c.Int64("cache-items"),
-		FreeSpace:         float32(c.Float64("free-space-ratio")),
-		CacheMode:         os.FileMode(cm),
-		CacheFullBlock:    !c.Bool("cache-partial-only"),
-		CacheLargeWrite:   c.Bool("cache-large-write"),
-		CacheChecksum:     c.String("verify-cache-checksum"),
-		CacheEviction:     c.String("cache-eviction"),
-		CacheScanInterval: utils.Duration(c.String("cache-scan-interval")),
-		CacheExpire:       utils.Duration(c.String("cache-expire")),
-		OSCache:           os.Getenv("JFS_DROP_OSCACHE") == "",
-		AutoCreate:        true,
+		CacheDir:          c.String("cache-dir"),                           // 本地缓存路径
+		CacheSize:         utils.ParseBytes(c, "cache-size", 'M'),          // 缓存总容量
+		CacheItems:        c.Int64("cache-items"),                          // 缓存文件对象数量限制
+		FreeSpace:         float32(c.Float64("free-space-ratio")),          // 本地磁盘预留剩余空间比例
+		CacheMode:         os.FileMode(cm),                                 // 缓存目录权限
+		CacheFullBlock:    !c.Bool("cache-partial-only"),                   // 是否缓存整个数据块 (默认是)
+		CacheLargeWrite:   c.Bool("cache-large-write"),                     // 大文件写入时是否同时也写入本地缓存
+		CacheChecksum:     c.String("verify-cache-checksum"),               // 校验缓存数据的算法
+		CacheEviction:     c.String("cache-eviction"),                      // 缓存淘汰策略 (如 LRU)
+		CacheScanInterval: utils.Duration(c.String("cache-scan-interval")), // 扫描缓存目录的间隔
+		CacheExpire:       utils.Duration(c.String("cache-expire")),        // 缓存失效时间
+		OSCache:           os.Getenv("JFS_DROP_OSCACHE") == "",             // 是否利用操作系统的内核页缓存
+		AutoCreate:        true,                                            // 自动创建缓存目录
 	}
 	if c.IsSet("max-readahead") {
 		chunkConf.Readahead = int(utils.ParseBytes(c, "max-readahead", 'M'))
 	} else {
+		// 默认预读 8 个数据块，提升顺序读取性能
 		chunkConf.Readahead = 8 * chunkConf.BlockSize
 	}
 
 	if chunkConf.UploadLimit == 0 {
-		chunkConf.UploadLimit = format.UploadLimit * 1e6 / 8
+		chunkConf.UploadLimit = format.UploadLimit * 1e6 / 8 // 若命令行未设，使用格式化时的限速
 	}
 	if chunkConf.DownloadLimit == 0 {
-		chunkConf.DownloadLimit = format.DownloadLimit * 1e6 / 8
+		chunkConf.DownloadLimit = format.DownloadLimit * 1e6 / 8 // 配置自检，确保 UUID 匹配及配置项合法
 	}
 	chunkConf.SelfCheck(format.UUID)
 	return chunkConf
@@ -444,23 +455,35 @@ func (h *storageHolder) Shutdown() {
 	object.Shutdown(h.ObjectStorage)
 }
 
+// 核心作用是实现对象存储配置的热加载。
+// 通常情况下，如果你修改了底层存储的 Access Key 或 Token，传统的文件系统可能需要重启挂载点。但通过这个方法，JuiceFS 可以在不中断服务的情况下，自动发现配置变化并切换到新的存储实例。
+// format：当前文件系统的基础配置。
+// cli：元数据客户端，用于监听配置变化。
+// patch：一个回调函数，通常用于将命令行传入的参数（如临时指定的 AK/SK）覆盖到从数据库读取的配置上。
 func NewReloadableStorage(format *meta.Format, cli meta.Meta, patch func(*meta.Format)) (object.ObjectStorage, error) {
+	// 在创建存储之前，先应用补丁确保配置是最新的。
 	if patch != nil {
 		patch(format)
 	}
+	// 根据当前的 format 信息（S3、OSS 等）实例化真正的对象存储连接（ObjectStorage）
 	blob, err := createStorage(*format)
 	if err != nil {
 		return nil, err
 	}
+	// 封装存储持有者 (Holder)
 	holder := &storageHolder{
 		ObjectStorage: blob,
 		fmt:           *format, // keep a copy to find the change
 	}
+	// 向元数据服务注册一个回调函数。当其他管理员修改了文件系统配置（如运行 juicefs config）时，元数据服务会通知所有在线客户端，触发这个回调。
 	cli.OnReload(func(new *meta.Format) {
+		// 对收到的新配置再次应用补丁，保证本地特定的命令行参数不会在重载时丢失。
 		if patch != nil {
 			patch(new)
 		}
 		old := &holder.fmt
+		// 对比新旧配置中关键的存储字段：存储类型、桶名、AccessKey、SecretKey、SessionToken 和存储类型。
+		// 只有当这些核心凭证或路径发生变化时，才触发重新创建逻辑，避免不必要的重连。
 		if new.Storage != old.Storage || new.Bucket != old.Bucket || new.AccessKey != old.AccessKey || new.SecretKey != old.SecretKey || new.SessionToken != old.SessionToken || new.StorageClass != old.StorageClass {
 			logger.Infof("found new configuration: storage=%s bucket=%s ak=%s storageClass=%s", new.Storage, new.Bucket, new.AccessKey, new.StorageClass)
 
